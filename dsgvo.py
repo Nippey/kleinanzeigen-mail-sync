@@ -131,8 +131,8 @@ def load_live(db):
     return chats, invalid
 
 
-def compare(conversations, chats, invalid=0):
-    """Only accept unique reciprocal chat matches with exact content/time evidence."""
+def chat_candidates(conversations, chats):
+    """Gather exact title/role and text/time evidence and reciprocal match counts."""
     candidates = []
     reverse = Counter()
     for c in conversations:
@@ -142,7 +142,12 @@ def compare(conversations, chats, invalid=0):
                 if label in chat.labels and keys.intersection(chat.entries)]
         candidates.append(hits)
         reverse.update(hits)
+    return candidates, reverse
 
+
+def compare(conversations, chats, invalid=0):
+    """Only accept unique reciprocal chat matches with exact content/time evidence."""
+    candidates, reverse = chat_candidates(conversations, chats)
     stats = Counter({k: 0 for k in (
         'fully_matched_chats', 'partially_matched_chats', 'unmatched_chats',
         'ambiguous_chats', 'matched_messages', 'not_matched_messages',
@@ -176,6 +181,38 @@ def compare(conversations, chats, invalid=0):
                 stats['not_matched_messages'] += n
         stats['matched_messages'] += matched
         stats['fully_matched_chats' if matched == len(c.entries) else 'partially_matched_chats'] += 1
+    return dict(stats)
+
+
+def history_plan(conversations, chats):
+    """Conservative read-only staging plan. Unknown direction is never inferred."""
+    candidates, reverse = chat_candidates(conversations, chats)
+    stats = Counter({k: 0 for k in (
+        'dsgvo_exact_existing', 'dsgvo_candidate_linked_chat',
+        'dsgvo_possible_overlap_same_minute', 'dsgvo_repeated_key',
+        'dsgvo_unlinked_chat_rows', 'dsgvo_ambiguous_chat_rows',
+        'dsgvo_empty_rows', 'dsgvo_unlinked_chats', 'dsgvo_ambiguous_chats')})
+    for c, hits in zip(conversations, candidates):
+        linked = len(hits) == 1 and reverse[hits[0]] == 1
+        if not linked:
+            stats['dsgvo_ambiguous_chats' if hits else 'dsgvo_unlinked_chats'] += 1
+        entries = chats[hits[0]].entries if linked else {}
+        minutes = {key[0] for key in entries}
+        keys = Counter(e.key() for e in c.entries)
+        for key, count in keys.items():
+            if key is None:
+                bucket = 'dsgvo_empty_rows'
+            elif not linked:
+                bucket = 'dsgvo_ambiguous_chat_rows' if hits else 'dsgvo_unlinked_chat_rows'
+            elif count != 1 or len(entries.get(key, [])) > 1:
+                bucket = 'dsgvo_repeated_key'
+            elif key in entries:
+                bucket = 'dsgvo_exact_existing'
+            elif key[0] in minutes:
+                bucket = 'dsgvo_possible_overlap_same_minute'
+            else:
+                bucket = 'dsgvo_candidate_linked_chat'
+            stats[bucket] += count
     return dict(stats)
 
 

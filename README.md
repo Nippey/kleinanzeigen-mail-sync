@@ -83,3 +83,34 @@ Supports initial inquiries ("Nachricht von"), replies ("Antwort von"), old inqui
 Older eBay Kleinanzeigen relay emails with neither custom ID and a valid RFC Message-ID are recognized only for the observed interessent-/anbieter- alias formats. They receive a deterministic local mail key derived from the RFC Message-ID and a **provisional** group key derived from the full relay address and normalized article title. Neither key is a native Kleinanzeigen ID. The email Date is used, not an assumed exact chat timestamp. These records are not matched to live or GDPR conversations automatically. Partial or repeated custom IDs remain rejected.
 
 `historical_unique_mails`, `historical_provisional_groups` and `historical_attachment_references` report these separately. `native_unique_mail_ids`, `mail_ids_not_in_live_archive` and `mail_chats` cover only native ID records, while `unique_mail_ids` includes both local and native keys. Historic group counts are not verified conversation counts. Still read-only; no mail, attachment or database import is performed.
+
+
+### Historical staging (v0.5.4)
+
+Recognizes the additional colon inquiry wrapper with informal reply instructions.
+Verified empty relay messages with native IDs, a plausible UUIDv1 timestamp and the
+observed relay-address format are counted as `empty_relay`; their content stays empty.
+
+The `history_plan` in every scan separates native mail IDs absent from the live
+archive, older mail-only records, empty mails, exact existing GDPR rows, unmatched
+rows in a uniquely linked chat, same-minute potential overlaps, repeated keys,
+unlinked/ambiguous chats and empty GDPR rows. Candidate rows are not proof of missing
+messages or of their direction.
+
+To avoid re-fetching all source emails during later import steps, optionally stage
+them locally:
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py scan-imap --diagnose --stage-history /data/history.sqlite3
+```
+
+This creates a NEW private SQLite database containing recognized original EML
+messages (including MIME attachments), parsed metadata, unique/conflicting key
+statuses, the original GDPR Markdown and the comparison summary. Conflicting
+source variants are kept, not automatically merged. Unrecognized messages remain
+in IMAP and are counted. The file is published atomically only on successful
+completion and an existing destination is never overwritten. It needs space for
+the source emails and SQLite overhead. Keep this file private; it contains personal
+data and original email headers. The live archive and IMAP folder are still
+read-only; no actual merger or mailbox export occurs. The regular scan without
+`--stage-history` does not create a database.

@@ -125,6 +125,67 @@ class MailTest(unittest.TestCase):
             self.assertEqual(result['mail_scan']['mail_ids_not_in_live_archive'],0)
             self.assertEqual(result['dsgvo_live_only'],result['dsgvo_live_plus_mail'])
 
+    def test_colon_inquiry_in_current_relay(self):
+        m=message(False)
+        m.replace_header('From','Example <testalias-'+'a'*39+'-ek-ek@mail.kleinanzeigen.de>')
+        m.set_content('Nachricht von: Example\n\nHallo\n\nBeantworte diese Nachricht einfach.')
+        self.assertEqual(mail_scan.parse_mail(m.as_bytes()).text,'Hallo')
+        m.add_alternative('<p><font><b>Nachricht von:</b> Example<br><br>Hallo<br></font></p>',subtype='html')
+        self.assertEqual(mail_scan.parse_mail(m.as_bytes()).text,'Hallo')
+
+    def test_verified_empty_relay(self):
+        m=message(False)
+        m.replace_header('From','Example <testalias-'+'a'*39+'-ek-ek@mail.ebay-kleinanzeigen.de>')
+        m.set_content('')
+        n=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual((n.template,n.text,n.attachments),('empty_relay','',0))
+        m.replace_header('X-Message-ID','not-a-uuid')
+        with self.assertRaises(mail_scan.UnrecognizedMail):
+            mail_scan.parse_mail(m.as_bytes())
+
+    def test_stage_preserves_originals_and_no_overwrite(self):
+        import contextlib, io, sqlite3, json
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            db=p/'archive.sqlite3'
+            archive.db_open(db).close()
+            before=db.read_bytes()
+            takeout=p/'takeout.md'
+            takeout.write_text(SAMPLE)
+            raw=message().as_bytes()
+            eml=p/'one.eml'
+            eml.write_bytes(raw)
+            dest=p/'history.sqlite3'
+            args=['--db',str(db),'--takeout',str(takeout),'--eml',str(eml),'--stage-history',str(dest)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(mail_scan.run(args),0)
+            self.assertEqual(db.read_bytes(),before)
+            self.assertEqual(dest.stat().st_mode & 0o777,0o600)
+            with sqlite3.connect(dest) as staged:
+                self.assertEqual(staged.execute('SELECT raw_eml FROM source_mails').fetchone()[0],raw)
+                self.assertEqual(staged.execute("SELECT value FROM metadata WHERE key='takeout.md'").fetchone()[0],takeout.read_bytes())
+                self.assertEqual(staged.execute('SELECT status FROM mail_keys').fetchone()[0],'unique')
+                plan=json.loads(staged.execute("SELECT value FROM metadata WHERE key='comparison'").fetchone()[0])['history_plan']
+                self.assertEqual(plan['dsgvo_exact_existing'],1)
+            old=dest.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()),self.assertRaises(SystemExit):
+                mail_scan.run(args)
+            self.assertEqual(dest.read_bytes(),old)
+
+    def test_stage_failure_no_published_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            takeout=p/'takeout.md'
+            takeout.write_text(SAMPLE)
+            dest=p/'history.sqlite3'
+            with self.assertRaises(RuntimeError):
+                with mail_scan.HistoryStage(dest,takeout) as stage:
+                    raw=message().as_bytes()
+                    stage.add(mail_scan.parse_mail(raw),raw)
+                    raise RuntimeError('synthetic failure')
+            self.assertFalse(dest.exists())
+            self.assertEqual(list(p.iterdir()),[takeout])
+
     def test_unknown_sender(self):
         m=message()
         m.replace_header('From','fake@example.invalid')

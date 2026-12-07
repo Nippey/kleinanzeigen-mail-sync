@@ -54,6 +54,18 @@ class TakeoutTests(unittest.TestCase):
         self.assertEqual(r['partially_matched_chats'], 1)
         self.assertEqual(r['takeout_messages'], 3)
 
+    def test_history_plan_separates_uncertain_rows(self):
+        chats, _ = dsgvo.load_live(self.db)
+        c=dsgvo.parse_takeout(self.path)[0]
+        c.entries.append(dsgvo.Entry(c.entries[0].timestamp,'Different text'))
+        plan=dsgvo.history_plan([c],chats)
+        self.assertEqual(plan['dsgvo_exact_existing'],1)
+        self.assertEqual(plan['dsgvo_candidate_linked_chat'],1)
+        self.assertEqual(plan['dsgvo_possible_overlap_same_minute'],1)
+        self.assertEqual(plan['dsgvo_empty_rows'],1)
+        self.assertEqual(sum(v for k,v in plan.items() if not k.endswith('_chats')),4)
+        self.assertEqual(dsgvo.history_plan([c,c],chats)['dsgvo_ambiguous_chat_rows'],6)
+
     def test_ambiguous_chat(self):
         archive.save(self.db, dict(self.meta, id='chat2'), [self.msg])
         r = self.compare()
