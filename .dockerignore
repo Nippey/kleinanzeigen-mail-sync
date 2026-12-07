@@ -2,3 +2,4 @@
 !Dockerfile
 !archive.py
 !dsgvo.py
+!mail_scan.py

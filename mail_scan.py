@@ -1,0 +1,273 @@
+"""Read-only IMAP diagnostics and reconciliation. No mail or database writes."""
+import argparse
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
+import imaplib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import ssl
+import uuid
+
+import dsgvo
+
+DOMAINS = {'mail.kleinanzeigen.de', 'mail.ebay-kleinanzeigen.de'}
+MAX_MAIL_BYTES = 25 * 1024 * 1024
+SUBJECT = re.compile(r'^(?:Re:\s*)?Nutzer-Anfrage zu deiner Anzeige ["„](.+)["“”]$', re.I)
+
+
+class UnrecognizedMail(ValueError):
+    pass
+
+
+class VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.chunks = []
+
+    def handle_data(self, data):
+        self.chunks.append(data)
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ('br', 'p', 'div', 'li'):
+            self.chunks.append('\n')
+
+    def handle_endtag(self, tag):
+        if tag in ('p', 'div', 'li'):
+            self.chunks.append('\n')
+
+
+def visible(html):
+    parser = VisibleText()
+    parser.feed(html)
+    return ''.join(parser.chunks).strip()
+
+
+def body_parts(msg):
+    return {kind: (part.get_content() if (part := msg.get_body(preferencelist=(kind,))) else '')
+            for kind in ('plain', 'html')}
+
+
+def modern_body(parts):
+    # The supplied template puts its sender and message inside one font block.
+    html = parts['html']
+    match = re.search(r'<b>\s*Antwort von\s*</b>\s*(.*?)<br\s*/?>\s*<br\s*/?>(.*?)</font>',
+                      html, flags=re.I | re.S)
+    if match:
+        return visible(match[1]), visible(match[2])
+    plain = parts['plain']
+    match = re.search(r'^Antwort von ([^\r\n]+)\s*\r?\n(.*?)^Um auf diese Nachricht zu antworten,',
+                      plain, flags=re.M | re.S)
+    if match:
+        return match[1].strip(), match[2].strip()
+    raise UnrecognizedMail('Unknown notification template')
+
+
+def uuid_date(mid, fallback):
+    try:
+        value = uuid.UUID(mid)
+        if value.version != 1:
+            return None
+        stamp = datetime(1582, 10, 15, tzinfo=timezone.utc) + timedelta(microseconds=value.time // 10)
+        # Avoid treating arbitrary identifiers or wildly different times as message dates.
+        if abs(stamp - fallback) > timedelta(days=1):
+            return None
+        return stamp
+    except (ValueError, OverflowError):
+        return None
+
+
+@dataclass(frozen=True)
+class Notification:
+    chat: str
+    mid: str
+    title: str
+    role: str
+    text: str
+    sender_name: str
+    sender_address: str
+    timestamp: datetime
+    precise_date: bool
+    attachments: int
+    template: str
+
+
+def parse_mail(raw):
+    msg = BytesParser(policy=policy.default).parsebytes(raw)
+    sender_name, sender_address = parseaddr(str(msg.get('From', '')))
+    local, _, domain = sender_address.lower().rpartition('@')
+    if domain not in DOMAINS or not local:
+        raise UnrecognizedMail('Other sender')
+    # Custom IDs are needed for safe reconciliation, never derive IDs from display text.
+    if len(msg.get_all('X-Conversation-ID', [])) != 1 or len(msg.get_all('X-Message-ID', [])) != 1:
+        raise UnrecognizedMail('Missing or repeated ID header')
+    chat = str(msg['X-Conversation-ID']).strip()
+    mid = str(msg['X-Message-ID']).strip().lower()
+    if not chat or not mid or len(chat) > 256 or len(mid) > 256:
+        raise UnrecognizedMail('Invalid ID header')
+    subject = SUBJECT.fullmatch(str(msg.get('Subject', '')))
+    if not subject:
+        raise UnrecognizedMail('Unknown subject format')
+    try:
+        mail_date = parsedate_to_datetime(str(msg['Date']))
+        if mail_date.tzinfo is None:
+            raise ValueError()
+        mail_date = mail_date.astimezone(timezone.utc)
+    except (ValueError, TypeError, OverflowError):
+        raise UnrecognizedMail('Invalid date') from None
+    stamp = uuid_date(mid, mail_date)
+    parts = body_parts(msg)
+    if domain == 'mail.kleinanzeigen.de' and local == 'noreply':
+        name, body = modern_body(parts)
+        template = 'modern'
+    elif domain == 'mail.ebay-kleinanzeigen.de' and local != 'noreply':
+        name, body = sender_name, parts['plain'] or visible(parts['html'])
+        if not body.strip():
+            raise UnrecognizedMail('Unknown legacy template')
+        template = 'legacy'
+    else:
+        raise UnrecognizedMail('Unknown sender template')
+    attachments = sum(1 for part in msg.walk() if part.get_content_disposition() == 'attachment')
+    return Notification(chat, mid, subject[1], 'SELLER', body.strip(), name,
+                        sender_address, stamp or mail_date, stamp is not None,
+                        attachments, template)
+
+
+def mailbox_name(name):
+    if not name or not name.isascii() or any(ord(c) < 32 for c in name):
+        raise ValueError('Use the exact ASCII/modified UTF-7 IMAP folder name')
+    return '"' + name.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def ok(result):
+    status, data = result
+    if status != 'OK':
+        raise RuntimeError('IMAP operation failed')
+    return data
+
+
+def scan_imap(args, stats):
+    host, user, password = (os.environ.get(k, '') for k in ('IMAP_HOST','IMAP_USER','IMAP_PASSWORD'))
+    if not all((host,user,password)):
+        raise ValueError('IMAP configuration incomplete')
+    port = int(os.getenv('IMAP_PORT','993'))
+    with imaplib.IMAP4_SSL(host, port, ssl_context=ssl.create_default_context(), timeout=60) as server:
+        ok(server.login(user,password))
+        if args.list_folders:
+            for row in ok(server.list()):
+                if row:
+                    print(row.decode('utf-8', errors='replace'))
+            return
+        folder = args.folder or os.getenv('IMAP_FOLDER','Kleinanzeigen')
+        ok(server.select(mailbox_name(folder), readonly=True))
+        # The server filter is only a convenience; the parser verifies exact sender domain.
+        data = ok(server.uid('SEARCH', None, 'OR', 'FROM', '"mail.kleinanzeigen.de"',
+                             'FROM', '"mail.ebay-kleinanzeigen.de"'))
+        uids = b' '.join(row for row in data if isinstance(row, bytes)).split()
+        stats['imap_candidates'] = len(uids)
+        for i, uid in enumerate(uids, 1):
+            records = ok(server.uid('FETCH', uid, '(RFC822.SIZE)'))
+            size = next((int(m[1]) for row in records if isinstance(row,bytes)
+                         and (m := re.search(rb'RFC822.SIZE (\d+)',row))), None)
+            if size is None or size > MAX_MAIL_BYTES:
+                stats['oversize_or_unknown_size'] += 1
+                continue
+            records = ok(server.uid('FETCH', uid, '(BODY.PEEK[])'))
+            raw = next((row[1] for row in records if isinstance(row,tuple)
+                        and isinstance(row[1],bytes)), None)
+            if raw is None:
+                stats['fetch_missing'] += 1
+                continue
+            if len(raw) > MAX_MAIL_BYTES:
+                stats['oversize_or_unknown_size'] += 1
+                continue
+            yield raw
+            if i % 100 == 0:
+                print(f'Examined {i}/{len(uids)} candidate mails', flush=True)
+
+
+def reconcile(notifications, db_path, takeout_path, stats):
+    with sqlite3.connect(Path(db_path).resolve().as_uri()+'?mode=ro',uri=True,timeout=15) as db:
+        db.execute('PRAGMA query_only=ON')
+        db.execute('BEGIN')
+        chats, invalid = dsgvo.load_live(db)
+        live_ids = {(str(c),str(m).lower()) for c,m in db.execute('SELECT chat,id FROM messages')}
+        db.rollback()
+    takeout = dsgvo.parse_takeout(takeout_path)
+    stats['live_id_matches'] = sum((n.chat,n.mid) in live_ids for n in notifications)
+    stats['mail_ids_not_in_live_archive'] = len(notifications)-stats['live_id_matches']
+    stats['mail_chats'] = len({n.chat for n in notifications})
+    stats['mail_chats_not_in_live_archive'] = len({n.chat for n in notifications} - chats.keys())
+    before = dsgvo.compare(takeout,chats,invalid)
+    for n in notifications:
+        # ID-matched API data stays authoritative; do not create a second record.
+        if (n.chat,n.mid) in live_ids or not n.precise_date:
+            continue
+        chat = chats.setdefault(n.chat,dsgvo.LiveChat())
+        chat.labels.add((dsgvo.normalize(n.title),n.role))
+        content = dsgvo.text_key(n.text)
+        if content:
+            minute = n.timestamp.replace(second=0,microsecond=0)
+            chat.entries[(minute,content)].append((n.mid,'received'))
+    after = dsgvo.compare(takeout,chats,invalid)
+    return {'mail_scan':dict(stats),'dsgvo_live_only':before,'dsgvo_live_plus_mail':after}
+
+
+def run(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--folder',help='Override IMAP_FOLDER')
+    parser.add_argument('--list-folders',action='store_true')
+    parser.add_argument('--db',default='/data/archive.sqlite3')
+    parser.add_argument('--takeout',default='/data/takeout.md')
+    parser.add_argument('--eml',nargs='+',help='Offline test with original EML files instead of IMAP')
+    args = parser.parse_args(argv)
+    stats = Counter({k:0 for k in ('parsed_mails','unrecognized_mails','duplicate_mail_ids','conflicting_mail_ids',
+                                  'modern','legacy','attachment_references','with_uuid_timestamp',
+                                  'empty_text','oversize_or_unknown_size','fetch_missing')})
+    if args.list_folders and args.eml:
+        parser.error('--list-folders and --eml cannot be combined')
+    try:
+        unique = {}
+        conflicts = set()
+        sources = (Path(p).read_bytes() for p in args.eml) if args.eml else scan_imap(args,stats)
+        for raw in sources:
+            try:
+                n = parse_mail(raw)
+            except (UnrecognizedMail, ValueError, TypeError, UnicodeError, LookupError, AttributeError):
+                stats['unrecognized_mails'] += 1
+                continue
+            stats['parsed_mails'] += 1
+            stats[n.template] += 1
+            key = n.chat,n.mid
+            if key in conflicts:
+                continue
+            if key in unique:
+                old = unique[key]
+                if (old.title,old.text,old.timestamp,old.attachments) != (n.title,n.text,n.timestamp,n.attachments):
+                    conflicts.add(key)
+                    del unique[key]
+                    stats['conflicting_mail_ids'] += 1
+                else:
+                    stats['duplicate_mail_ids'] += 1
+                continue
+            unique[key] = n
+        if args.list_folders:
+            return 0
+        notifications = list(unique.values())
+        stats['unique_mail_ids'] = len(notifications)
+        stats['attachment_references'] = sum(n.attachments for n in notifications)
+        stats['with_uuid_timestamp'] = sum(n.precise_date for n in notifications)
+        stats['empty_text'] = sum(not n.text for n in notifications)
+        result = reconcile(notifications,args.db,args.takeout,stats)
+    except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, imaplib.IMAP4.error) as error:
+        parser.exit(1,f'Mail scan failed ({type(error).__name__}); check local IMAP settings, folder and paths.\n')
+    print('IMAP comparison (read-only; no database or mailbox writes)')
+    print(json.dumps(result,indent=2))
+    return 0

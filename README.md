@@ -1,4 +1,4 @@
-# Kleinanzeigen Mail Sync — v0.5.0
+# Kleinanzeigen Mail Sync — v0.5.1
 Initial local archive, no IMAP writes. Unofficial API; automated account access may violate terms and lead to suspension. Reading chats may alter read status. Review upstream https://github.com/monkrel/kleinanzeigen-api before enabling. Authentication and sample payload fields were verified on a live account; full backup remains untested. API pagination and actual payload fields need validation; completeness is not guaranteed. Raw snapshots contain the library-returned data, not necessarily full server responses or attachment binaries.
 
 ## Unraid
@@ -46,3 +46,16 @@ Dry-run is the only supported mode in this release. The database is opened read-
 The worker continues to archive live messages independently.
 
 The output contains aggregate counts only. Matching uses exact normalized ad title, role, text and UTC minute, with at least one shared message to link a conversation. Only unique reciprocal conversation matches and unique message keys are counted as matched. Duplicate keys, competing chat matches and empty texts are kept unresolved. No direction is guessed. `not_matched_messages` means nonempty rows without a verified match, not necessarily records missing from the archive; changed titles or text may prevent matching. `direction_*` refers only to matched rows. System events are counted as rows, not necessarily human messages. Empty rows may represent attachments or system events and are not automatically paired. No data is uploaded to an AI provider or external service. A later release will stage historical records and reconcile existing mail before IMAP writing is enabled.
+
+## Read-only IMAP comparison (v0.5.1)
+
+Set IMAP_HOST, IMAP_PORT (993 default), IMAP_USER, IMAP_PASSWORD and IMAP_FOLDER in the private Unraid config.env. TLS certificate verification is mandatory. Never commit credentials or original EML exports.
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py scan-imap --list-folders
+docker compose run --rm --no-deps archive python /app/archive.py scan-imap
+```
+
+Use the exact IMAP folder name (ASCII or modified UTF-7 as returned by LIST); optionally override with --folder. The scanner selects one folder read-only and fetches matching sender domains with BODY.PEEK[] (does not mark messages read). It scans candidates up to 25 MiB each and prints counts only, except explicit folder listing. No links are opened, no attachments or messages are saved, and no IMAP or database writes are performed. Offline testing: scan-imap --eml file1.eml file2.eml --db /data/archive.sqlite3 --takeout /data/takeout.md.
+
+Recognizes the supplied legacy eBay Kleinanzeigen direct-body template and the modern seller-answer notification template. Unknown subjects or templates, missing IDs and other sender domains remain unrecognized. Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; actual historical import remains disabled.

@@ -16,3 +16,6 @@ __pycache__/
 # Private GDPR takeouts
 takeout*.md
 import/
+*.eml.txt
+*.eml-*.txt
+upload/
