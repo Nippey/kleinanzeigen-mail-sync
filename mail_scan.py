@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import sqlite3
 import ssl
+import tempfile
 import uuid
 
 import dsgvo
@@ -220,6 +221,87 @@ def reconcile(notifications, db_path, takeout_path, stats):
     return {'mail_scan':dict(stats),'dsgvo_live_only':before,'dsgvo_live_plus_mail':after}
 
 
+def diagnostic_profile(raw, error):
+    """Return only fixed, privacy-safe categories; never copy message text into logs."""
+    reason = str(error) if isinstance(error, UnrecognizedMail) else 'MIME or decoding error'
+    profile = {'reason': reason, 'sender': 'other', 'subject': 'other',
+               'ids': 'unknown', 'body': 'unknown'}
+    try:
+        msg = BytesParser(policy=policy.default).parsebytes(raw)
+        _, addr = parseaddr(str(msg.get('From','')))
+        local, _, domain = addr.lower().rpartition('@')
+        if domain in DOMAINS:
+            profile['sender'] = ('current' if domain == 'mail.kleinanzeigen.de' else 'legacy') + ('_noreply' if local == 'noreply' else '_other')
+        subject = str(msg.get('Subject','')).casefold()
+        if SUBJECT.fullmatch(subject):
+            profile['subject'] = 'known_seller_subject'
+        elif 'nutzer-anfrage' in subject or 'nutzeranfrage' in subject:
+            profile['subject'] = 'user_inquiry_variant'
+        elif 'deiner anzeige' in subject or 'ihre anzeige' in subject:
+            profile['subject'] = 'own_ad_variant'
+        elif 'deine anfrage' in subject or 'deiner anfrage' in subject or 'ihre anfrage' in subject:
+            profile['subject'] = 'own_inquiry_variant'
+        elif 'antwort' in subject or 'nachricht' in subject or 'anfrage' in subject:
+            profile['subject'] = 'message_variant'
+        elif any(k in subject for k in ('bewertung','zahlung','bezahlt','versand','lieferung','erstattung','sicher bezahlen','kauf')):
+            profile['subject'] = 'transaction_or_rating'
+        elif 'anzeige' in subject:
+            profile['subject'] = 'ad_notice'
+        cid, mid = [len(msg.get_all(h, [])) for h in ('X-Conversation-ID','X-Message-ID')]
+        profile['ids'] = ('repeated' if max(cid,mid)>1 else 'both' if cid and mid else 'conversation_only' if cid else 'message_only' if mid else 'neither')
+        try:
+            parts = body_parts(msg)
+            body = (parts['plain'] + ' ' + visible(parts['html'])).casefold()
+            profile['body'] = ('answer_from' if 'antwort von' in body else
+                               'message_from' if 'nachricht von' in body else
+                               'inquiry_from' if 'anfrage von' in body else
+                               'reply_instruction' if 'um auf diese nachricht zu antworten' in body else
+                               'other_text' if body.strip() else 'empty')
+        except (ValueError, TypeError, LookupError, AttributeError):
+            profile['body'] = 'decode_error'
+    except (ValueError, TypeError, LookupError, AttributeError):
+        pass
+    return profile
+
+
+class Diagnostics:
+    """Aggregate rejected templates; optionally save limited private local examples."""
+    def __init__(self, directory=None, limit=12):
+        self.directory = None
+        if directory:
+            parent = Path(directory)
+            parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.directory = Path(tempfile.mkdtemp(prefix='scan-', dir=parent))
+        self.limit = limit
+        self.samples = 0
+        self.groups = {}
+
+    def add(self, raw, error):
+        profile = diagnostic_profile(raw,error)
+        key = tuple(profile.values())
+        if key not in self.groups:
+            self.groups[key] = dict(profile,count=0,sample=None)
+        group = self.groups[key]
+        group['count'] += 1
+        # Never save mail from other senders, and never overwrite existing files.
+        if self.directory and self.samples < self.limit and not group['sample'] and profile['sender'] != 'other':
+            filename = f'sample-{self.samples+1:02d}.eml'
+            with (self.directory/filename).open('xb') as f:
+                os.chmod(f.fileno(),0o600)
+                f.write(raw)
+            group['sample'] = filename
+            self.samples += 1
+
+    def report(self):
+        reasons = Counter()
+        for group in self.groups.values():
+            reasons[group['reason']] += group['count']
+        return {'reasons':dict(reasons),
+                'groups':sorted(self.groups.values(), key=lambda g:-g['count']),
+                'sample_directory':str(self.directory) if self.directory else None,
+                'samples_saved':self.samples}
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--folder',help='Override IMAP_FOLDER')
@@ -227,21 +309,26 @@ def run(argv=None):
     parser.add_argument('--db',default='/data/archive.sqlite3')
     parser.add_argument('--takeout',default='/data/takeout.md')
     parser.add_argument('--eml',nargs='+',help='Offline test with original EML files instead of IMAP')
+    parser.add_argument('--diagnose', action='store_true', help='Group unrecognized mail by privacy-safe categories')
+    parser.add_argument('--sample-dir', help='Optional local directory for up to 12 original rejected EML samples (implies --diagnose)')
     args = parser.parse_args(argv)
     stats = Counter({k:0 for k in ('parsed_mails','unrecognized_mails','duplicate_mail_ids','conflicting_mail_ids',
                                   'modern','legacy','attachment_references','with_uuid_timestamp',
                                   'empty_text','oversize_or_unknown_size','fetch_missing')})
-    if args.list_folders and args.eml:
-        parser.error('--list-folders and --eml cannot be combined')
+    if args.list_folders and (args.eml or args.diagnose or args.sample_dir):
+        parser.error('--list-folders cannot be combined with --eml or diagnostics')
     try:
+        diagnostics = Diagnostics(args.sample_dir) if args.diagnose or args.sample_dir else None
         unique = {}
         conflicts = set()
         sources = (Path(p).read_bytes() for p in args.eml) if args.eml else scan_imap(args,stats)
         for raw in sources:
             try:
                 n = parse_mail(raw)
-            except (UnrecognizedMail, ValueError, TypeError, UnicodeError, LookupError, AttributeError):
+            except (UnrecognizedMail, ValueError, TypeError, UnicodeError, LookupError, AttributeError) as error:
                 stats['unrecognized_mails'] += 1
+                if diagnostics:
+                    diagnostics.add(raw,error)
                 continue
             stats['parsed_mails'] += 1
             stats[n.template] += 1
@@ -266,6 +353,8 @@ def run(argv=None):
         stats['with_uuid_timestamp'] = sum(n.precise_date for n in notifications)
         stats['empty_text'] = sum(not n.text for n in notifications)
         result = reconcile(notifications,args.db,args.takeout,stats)
+        if diagnostics:
+            result['unrecognized_diagnostics'] = diagnostics.report()
     except (OSError, sqlite3.Error, ValueError, RuntimeError, TypeError, imaplib.IMAP4.error) as error:
         parser.exit(1,f'Mail scan failed ({type(error).__name__}); check local IMAP settings, folder and paths.\n')
     print('IMAP comparison (read-only; no database or mailbox writes)')

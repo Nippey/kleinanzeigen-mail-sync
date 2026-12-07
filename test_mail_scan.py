@@ -67,3 +67,38 @@ class MailTest(unittest.TestCase):
             self.assertEqual(list(mail_scan.scan_imap(args,Counter())),[raw])
         server.select.assert_called_once_with('"Kleinanzeigen"',readonly=True)
         server.uid.assert_any_call('FETCH',b'1','(BODY.PEEK[])')
+
+    def test_diagnostics_private_categories(self):
+        m=message()
+        m.replace_header('Subject','Antwort zu deiner Anfrage "Secret article"')
+        raw=m.as_bytes()
+        with self.assertRaises(mail_scan.UnrecognizedMail) as cm:
+            mail_scan.parse_mail(raw)
+        d=mail_scan.Diagnostics()
+        d.add(raw,cm.exception)
+        d.add(raw,cm.exception)
+        report=d.report()
+        self.assertEqual(report['reasons'],{'Unknown subject format':2})
+        group=report['groups'][0]
+        self.assertEqual(group['subject'],'own_inquiry_variant')
+        self.assertEqual(group['ids'],'both')
+        self.assertNotIn('Secret article',str(report))
+        self.assertNotIn(m['X-Message-ID'],str(report))
+        self.assertEqual(report['samples_saved'],0)
+
+    def test_sample_storage_bounded_and_private(self):
+        m=message()
+        m.replace_header('Subject','Unknown template')
+        raw=m.as_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            d=mail_scan.Diagnostics(tmp,limit=1)
+            d.add(raw,mail_scan.UnrecognizedMail('Unknown subject format'))
+            d.add(raw,mail_scan.UnrecognizedMail('Unknown subject format'))
+            other=message()
+            other.replace_header('From','external@example.invalid')
+            d.add(other.as_bytes(),mail_scan.UnrecognizedMail('Other sender'))
+            self.assertEqual(d.report()['samples_saved'],1)
+            p=d.directory/'sample-01.eml'
+            self.assertEqual(p.read_bytes(),raw)
+            self.assertEqual(p.stat().st_mode & 0o777,0o600)
+            self.assertEqual(d.directory.stat().st_mode & 0o777,0o700)

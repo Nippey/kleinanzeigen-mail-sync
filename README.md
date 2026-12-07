@@ -1,4 +1,4 @@
-# Kleinanzeigen Mail Sync — v0.5.1
+# Kleinanzeigen Mail Sync — v0.5.2
 Initial local archive, no IMAP writes. Unofficial API; automated account access may violate terms and lead to suspension. Reading chats may alter read status. Review upstream https://github.com/monkrel/kleinanzeigen-api before enabling. Authentication and sample payload fields were verified on a live account; full backup remains untested. API pagination and actual payload fields need validation; completeness is not guaranteed. Raw snapshots contain the library-returned data, not necessarily full server responses or attachment binaries.
 
 ## Unraid
@@ -59,3 +59,18 @@ docker compose run --rm --no-deps archive python /app/archive.py scan-imap
 Use the exact IMAP folder name (ASCII or modified UTF-7 as returned by LIST); optionally override with --folder. The scanner selects one folder read-only and fetches matching sender domains with BODY.PEEK[] (does not mark messages read). It scans candidates up to 25 MiB each and prints counts only, except explicit folder listing. No links are opened, no attachments or messages are saved, and no IMAP or database writes are performed. Offline testing: scan-imap --eml file1.eml file2.eml --db /data/archive.sqlite3 --takeout /data/takeout.md.
 
 Recognizes the supplied legacy eBay Kleinanzeigen direct-body template and the modern seller-answer notification template. Unknown subjects or templates, missing IDs and other sender domains remain unrecognized. Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; actual historical import remains disabled.
+
+### Unrecognized notification diagnostics (v0.5.2)
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py scan-imap --diagnose
+```
+
+Adds categorized reasons and template profiles. No names, mail addresses, actual subjects, messages, IDs or attachment contents are printed. The recognized-mail counts and matching rules are unchanged.
+Optionally save up to 12 representative unrecognized original EML files, one per profile, locally:
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py scan-imap --sample-dir /data/mail-diagnostics
+```
+
+The sample directory is a new private subdirectory on each run, with filenames and groups reported in JSON. These are private original messages and may contain personal data and attachments; never add them to Git or share without review. Only messages from the two recognized sender domains qualify for sample copies. This option writes only the explicitly requested local sample files; IMAP and SQLite remain read-only.
