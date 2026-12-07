@@ -37,6 +37,94 @@ class MailTest(unittest.TestCase):
             self.assertTrue(n.precise_date)
             self.assertEqual(n.attachments,int(modern))
 
+    def test_new_inquiry_paragraph(self):
+        m=message()
+        m.clear_content()
+        m.set_content('Fallback')
+        m.add_alternative('<p><b>Nachricht von</b> Example<br><br>Hi<br />there</p><p>Footer</p>',subtype='html')
+        n=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual((n.text,n.sender_name,n.template),('Hi\nthere','Example','modern'))
+
+    def test_current_relays_and_reply_prefixes(self):
+        for wrapped in (False,True):
+            m=message(False)
+            m.replace_header('From','Example <testalias-'+'a'*39+'-ek-ek@mail.kleinanzeigen.de>')
+            m.replace_header('Subject','AW: Re: Nutzer-Anfrage zu deiner Anzeige "Sample item"')
+            m.set_content('Antwort von Example\n\nHallo\n\nUm auf diese Nachricht zu antworten, use the app.' if wrapped else 'Hallo')
+            n=mail_scan.parse_mail(m.as_bytes())
+            self.assertEqual(n.text,'Hallo')
+            self.assertEqual(n.template,'modern' if wrapped else 'legacy')
+
+    def test_relay_unicode_and_attachment_only(self):
+        m=message(False)
+        m.set_content('Gr??e')
+        m.add_alternative('<body>Grüße<img src="https://example.invalid/pixel"></body>',subtype='html')
+        self.assertEqual(mail_scan.parse_mail(m.as_bytes()).text,'Grüße')
+        m.clear_content()
+        m.set_content('  ')
+        with self.assertRaises(mail_scan.UnrecognizedMail):
+            mail_scan.parse_mail(m.as_bytes())
+        m.add_attachment(b'fake',maintype='image',subtype='jpeg',filename='example.jpg')
+        n=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual((n.text,n.attachments),('',1))
+
+    def historical_mail(self, alias='interessent-example'):
+        m=message(False)
+        del m['X-Conversation-ID']
+        del m['X-Message-ID']
+        m['Message-ID']='<historical@example.invalid>'
+        m.replace_header('From',f'Example <{alias}@mail.ebay-kleinanzeigen.de>')
+        m.replace_header('Date','Thu, 29 Jun 2017 16:48:10 +0100')
+        return m
+
+    def test_old_inquiry_and_provisional_ids(self):
+        m=self.historical_mail()
+        m.set_content('Nachricht von: Example\n\nHello\n\nBeantworten Sie diese Nachricht einfach.')
+        n=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual((n.text,n.template,n.native_ids,n.precise_date),('Hello','historical_no_ids',False,False))
+        self.assertTrue(n.mid.startswith('mail:'))
+        self.assertTrue(n.chat.startswith('mail-chat:'))
+        self.assertEqual(n,mail_scan.parse_mail(m.as_bytes()))
+        m.replace_header('Message-ID','<second@example.invalid>')
+        n2=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual(n.chat,n2.chat)
+        self.assertNotEqual(n.mid,n2.mid)
+        m.replace_header('Subject','Nutzer-Anfrage zu deiner Anzeige "Another item"')
+        self.assertNotEqual(n.chat,mail_scan.parse_mail(m.as_bytes()).chat)
+
+    def test_historical_buyer_and_attachment(self):
+        m=self.historical_mail('anbieter-example')
+        m.set_content('')
+        m.add_attachment(b'fake',maintype='image',subtype='jpeg',filename='example.jpg')
+        n=mail_scan.parse_mail(m.as_bytes())
+        self.assertEqual((n.role,n.attachments,n.native_ids),('BUYER',1,False))
+
+    def test_missing_ids_not_guessed(self):
+        m=self.historical_mail()
+        m['X-Message-ID']='some-id'
+        with self.assertRaises(mail_scan.UnrecognizedMail):
+            mail_scan.parse_mail(m.as_bytes())
+        del m['X-Message-ID']
+        del m['Message-ID']
+        with self.assertRaises(mail_scan.UnrecognizedMail):
+            mail_scan.parse_mail(m.as_bytes())
+        m['Message-ID']='<historical@example.invalid>'
+        m.replace_header('From','Other <random@mail.ebay-kleinanzeigen.de>')
+        with self.assertRaises(mail_scan.UnrecognizedMail):
+            mail_scan.parse_mail(m.as_bytes())
+
+    def test_historical_excluded_from_native_reconciliation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p=Path(tmp)
+            archive.db_open(p/'archive.sqlite3').close()
+            (p/'takeout.md').write_text(SAMPLE)
+            n=mail_scan.parse_mail(self.historical_mail().as_bytes())
+            result=mail_scan.reconcile([n],p/'archive.sqlite3',p/'takeout.md',Counter())
+            self.assertEqual(result['mail_scan']['historical_unique_mails'],1)
+            self.assertEqual(result['mail_scan']['native_unique_mail_ids'],0)
+            self.assertEqual(result['mail_scan']['mail_ids_not_in_live_archive'],0)
+            self.assertEqual(result['dsgvo_live_only'],result['dsgvo_live_plus_mail'])
+
     def test_unknown_sender(self):
         m=message()
         m.replace_header('From','fake@example.invalid')

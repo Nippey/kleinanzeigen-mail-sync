@@ -7,6 +7,7 @@ from email import policy
 from email.parser import BytesParser
 from email.utils import parseaddr, parsedate_to_datetime
 from html.parser import HTMLParser
+import hashlib
 import imaplib
 import json
 import os
@@ -21,7 +22,7 @@ import dsgvo
 
 DOMAINS = {'mail.kleinanzeigen.de', 'mail.ebay-kleinanzeigen.de'}
 MAX_MAIL_BYTES = 25 * 1024 * 1024
-SUBJECT = re.compile(r'^(?:Re:\s*)?Nutzer-Anfrage zu deiner Anzeige ["„](.+)["“”]$', re.I)
+SUBJECT = re.compile(r'^(?:(?:Re|AW):\s*)*Nutzer-Anfrage zu deiner Anzeige ["„](.+)["“”]$', re.I)
 
 
 class UnrecognizedMail(ValueError):
@@ -57,18 +58,53 @@ def body_parts(msg):
 
 
 def modern_body(parts):
-    # The supplied template puts its sender and message inside one font block.
+    # First inquiries use "Nachricht von", replies use "Antwort von".
+    # Newer templates omit the font element and close the paragraph instead.
     html = parts['html']
-    match = re.search(r'<b>\s*Antwort von\s*</b>\s*(.*?)<br\s*/?>\s*<br\s*/?>(.*?)</font>',
+    match = re.search(r'<b>\s*(?:Antwort|Nachricht) von\s*</b>\s*(.*?)<br\s*/?>\s*<br\s*/?>(.*?)</(?:font|p)>',
                       html, flags=re.I | re.S)
     if match:
         return visible(match[1]), visible(match[2])
     plain = parts['plain']
-    match = re.search(r'^Antwort von ([^\r\n]+)\s*\r?\n(.*?)^Um auf diese Nachricht zu antworten,',
+    match = re.search(r'^(?:Antwort|Nachricht) von ([^\r\n]+)\s*\r?\n(.*?)^Um auf diese Nachricht zu antworten,',
                       plain, flags=re.M | re.S)
     if match:
         return match[1].strip(), match[2].strip()
     raise UnrecognizedMail('Unknown notification template')
+
+
+def old_inquiry(parts):
+    match = re.search(r'<b>\s*Nachricht von:\s*</b>\s*(.*?)<br\s*/?>\s*<br\s*/?>(.*?)</(?:font|p)>',
+                      parts['html'], flags=re.I | re.S)
+    if match:
+        return visible(match[1]), visible(match[2])
+    match = re.search(r'^Nachricht von:\s*([^\r\n]+)\r?\n(.*?)^Beantworten Sie diese Nachricht',
+                      parts['plain'], flags=re.M | re.S)
+    if match:
+        return match[1].strip(), match[2].strip()
+    raise UnrecognizedMail('Unknown old inquiry template')
+
+
+def relay_body(parts, sender_name, attachments):
+    combined = parts['plain'] + ' ' + visible(parts['html'])
+    # Detect wrapped notifications before interpreting a relay as a direct reply.
+    if re.search(r'\b(?:Antwort|Nachricht) von\s*:', combined, re.I):
+        if 'Beantworten Sie diese Nachricht' in combined:
+            return (*old_inquiry(parts), 'legacy')
+    if re.search(r'Um auf diese Nachricht zu antworten,', dsgvo.normalize(combined), re.I):
+        return (*modern_body(parts), 'modern')
+    if re.search(r'Ein Interessent hat eine Anfrage|Beantworten Sie diese Nachricht', combined, re.I):
+        raise UnrecognizedMail('Unknown notification template')
+    plain, html = parts['plain'].strip(), visible(parts['html'])
+    # Some relay plain parts replace Unicode with question marks.
+    body = html if not plain or (html and plain.count('?') > html.count('?')) else plain
+    if not body and not attachments:
+        raise UnrecognizedMail('Empty relay without attachment')
+    return sender_name, body, 'legacy'
+
+
+def synthetic_id(prefix, *fields):
+    return prefix + ':' + hashlib.sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
 
 
 def uuid_date(mid, fallback):
@@ -98,6 +134,7 @@ class Notification:
     precise_date: bool
     attachments: int
     template: str
+    native_ids: bool = True
 
 
 def parse_mail(raw):
@@ -106,13 +143,22 @@ def parse_mail(raw):
     local, _, domain = sender_address.lower().rpartition('@')
     if domain not in DOMAINS or not local:
         raise UnrecognizedMail('Other sender')
-    # Custom IDs are needed for safe reconciliation, never derive IDs from display text.
-    if len(msg.get_all('X-Conversation-ID', [])) != 1 or len(msg.get_all('X-Message-ID', [])) != 1:
+    cid_headers = msg.get_all('X-Conversation-ID', [])
+    mid_headers = msg.get_all('X-Message-ID', [])
+    native = len(cid_headers) == len(mid_headers) == 1
+    old_alias = domain == 'mail.ebay-kleinanzeigen.de' and re.fullmatch(r'(?:interessent|anbieter)-[a-z0-9]+', local)
+    # The old alias provides a provisional grouping only, not an API chat ID.
+    if native:
+        chat, mid = str(cid_headers[0]).strip(), str(mid_headers[0]).strip().lower()
+        if not chat or not mid or len(chat) > 256 or len(mid) > 256:
+            raise UnrecognizedMail('Invalid ID header')
+    elif cid_headers or mid_headers or not old_alias:
         raise UnrecognizedMail('Missing or repeated ID header')
-    chat = str(msg['X-Conversation-ID']).strip()
-    mid = str(msg['X-Message-ID']).strip().lower()
-    if not chat or not mid or len(chat) > 256 or len(mid) > 256:
-        raise UnrecognizedMail('Invalid ID header')
+    else:
+        headers = msg.get_all('Message-ID', [])
+        if len(headers) != 1 or not re.fullmatch(r'<[^<>\s]+@[^<>\s]+>', str(headers[0]).strip()):
+            raise UnrecognizedMail('Missing or invalid RFC Message-ID')
+        mid = synthetic_id('mail', str(headers[0]).strip())
     subject = SUBJECT.fullmatch(str(msg.get('Subject', '')))
     if not subject:
         raise UnrecognizedMail('Unknown subject format')
@@ -123,22 +169,25 @@ def parse_mail(raw):
         mail_date = mail_date.astimezone(timezone.utc)
     except (ValueError, TypeError, OverflowError):
         raise UnrecognizedMail('Invalid date') from None
-    stamp = uuid_date(mid, mail_date)
+    if not native:
+        chat = synthetic_id('mail-chat', sender_address.lower(), dsgvo.normalize(subject[1]))
+    stamp = uuid_date(mid, mail_date) if native else None
     parts = body_parts(msg)
-    if domain == 'mail.kleinanzeigen.de' and local == 'noreply':
+    attachments = sum(1 for part in msg.walk() if part.get_content_disposition() == 'attachment')
+    role = 'BUYER' if old_alias and local.startswith('anbieter-') else 'SELLER'
+    if local == 'noreply' and domain == 'mail.kleinanzeigen.de':
         name, body = modern_body(parts)
         template = 'modern'
-    elif domain == 'mail.ebay-kleinanzeigen.de' and local != 'noreply':
-        name, body = sender_name, parts['plain'] or visible(parts['html'])
-        if not body.strip():
-            raise UnrecognizedMail('Unknown legacy template')
-        template = 'legacy'
+    elif (domain == 'mail.ebay-kleinanzeigen.de' and local != 'noreply') or (
+            domain == 'mail.kleinanzeigen.de' and re.fullmatch(r'[a-z0-9]+-[a-f0-9]{39}-ek-ek', local)):
+        name, body, template = relay_body(parts, sender_name, attachments)
     else:
         raise UnrecognizedMail('Unknown sender template')
-    attachments = sum(1 for part in msg.walk() if part.get_content_disposition() == 'attachment')
-    return Notification(chat, mid, subject[1], 'SELLER', body.strip(), name,
+    if not native:
+        template = 'historical_no_ids'
+    return Notification(chat, mid, subject[1], role, body.strip(), name,
                         sender_address, stamp or mail_date, stamp is not None,
-                        attachments, template)
+                        attachments, template, native)
 
 
 def mailbox_name(name):
@@ -202,6 +251,12 @@ def reconcile(notifications, db_path, takeout_path, stats):
         live_ids = {(str(c),str(m).lower()) for c,m in db.execute('SELECT chat,id FROM messages')}
         db.rollback()
     takeout = dsgvo.parse_takeout(takeout_path)
+    historical = [n for n in notifications if not n.native_ids]
+    notifications = [n for n in notifications if n.native_ids]
+    stats['historical_unique_mails'] = len(historical)
+    stats['historical_provisional_groups'] = len({n.chat for n in historical})
+    stats['historical_attachment_references'] = sum(n.attachments for n in historical)
+    stats['native_unique_mail_ids'] = len(notifications)
     stats['live_id_matches'] = sum((n.chat,n.mid) in live_ids for n in notifications)
     stats['mail_ids_not_in_live_archive'] = len(notifications)-stats['live_id_matches']
     stats['mail_chats'] = len({n.chat for n in notifications})
@@ -313,7 +368,7 @@ def run(argv=None):
     parser.add_argument('--sample-dir', help='Optional local directory for up to 12 original rejected EML samples (implies --diagnose)')
     args = parser.parse_args(argv)
     stats = Counter({k:0 for k in ('parsed_mails','unrecognized_mails','duplicate_mail_ids','conflicting_mail_ids',
-                                  'modern','legacy','attachment_references','with_uuid_timestamp',
+                                  'modern','legacy','historical_no_ids','attachment_references','with_uuid_timestamp',
                                   'empty_text','oversize_or_unknown_size','fetch_missing')})
     if args.list_folders and (args.eml or args.diagnose or args.sample_dir):
         parser.error('--list-folders cannot be combined with --eml or diagnostics')

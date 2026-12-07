@@ -58,7 +58,7 @@ docker compose run --rm --no-deps archive python /app/archive.py scan-imap
 
 Use the exact IMAP folder name (ASCII or modified UTF-7 as returned by LIST); optionally override with --folder. The scanner selects one folder read-only and fetches matching sender domains with BODY.PEEK[] (does not mark messages read). It scans candidates up to 25 MiB each and prints counts only, except explicit folder listing. No links are opened, no attachments or messages are saved, and no IMAP or database writes are performed. Offline testing: scan-imap --eml file1.eml file2.eml --db /data/archive.sqlite3 --takeout /data/takeout.md.
 
-Recognizes the supplied legacy eBay Kleinanzeigen direct-body template and the modern seller-answer notification template. Unknown subjects or templates, missing IDs and other sender domains remain unrecognized. Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; actual historical import remains disabled.
+Recognizes the supplied legacy and current Kleinanzeigen direct-body and wrapped notification templates. Unknown subjects, unsupported templates and other sender domains remain unrecognized. Since v0.5.3, specific historical relay messages with neither custom ID are counted separately (see below). Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; actual historical import remains disabled.
 
 ### Unrecognized notification diagnostics (v0.5.2)
 
@@ -66,7 +66,7 @@ Recognizes the supplied legacy eBay Kleinanzeigen direct-body template and the m
 docker compose run --rm --no-deps archive python /app/archive.py scan-imap --diagnose
 ```
 
-Adds categorized reasons and template profiles. No names, mail addresses, actual subjects, messages, IDs or attachment contents are printed. The recognized-mail counts and matching rules are unchanged.
+Adds categorized reasons and template profiles. No names, mail addresses, actual subjects, messages, IDs or attachment contents are printed. Diagnostics alone do not change the matching rules.
 Optionally save up to 12 representative unrecognized original EML files, one per profile, locally:
 
 ```sh
@@ -74,3 +74,12 @@ docker compose run --rm --no-deps archive python /app/archive.py scan-imap --sam
 ```
 
 The sample directory is a new private subdirectory on each run, with filenames and groups reported in JSON. These are private original messages and may contain personal data and attachments; never add them to Git or share without review. Only messages from the two recognized sender domains qualify for sample copies. This option writes only the explicitly requested local sample files; IMAP and SQLite remain read-only.
+
+
+### Extended notification parsing (v0.5.3)
+
+Supports initial inquiries ("Nachricht von"), replies ("Antwort von"), old inquiry wrappers, current-domain relay addresses, nested AW:/Re: prefixes and image-only relay messages. HTML can recover Unicode lost in the plain-text alternative; tracking images are never loaded.
+
+Older eBay Kleinanzeigen relay emails with neither custom ID and a valid RFC Message-ID are recognized only for the observed interessent-/anbieter- alias formats. They receive a deterministic local mail key derived from the RFC Message-ID and a **provisional** group key derived from the full relay address and normalized article title. Neither key is a native Kleinanzeigen ID. The email Date is used, not an assumed exact chat timestamp. These records are not matched to live or GDPR conversations automatically. Partial or repeated custom IDs remain rejected.
+
+`historical_unique_mails`, `historical_provisional_groups` and `historical_attachment_references` report these separately. `native_unique_mail_ids`, `mail_ids_not_in_live_archive` and `mail_chats` cover only native ID records, while `unique_mail_ids` includes both local and native keys. Historic group counts are not verified conversation counts. Still read-only; no mail, attachment or database import is performed.
