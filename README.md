@@ -114,3 +114,47 @@ the source emails and SQLite overhead. Keep this file private; it contains perso
 data and original email headers. The live archive and IMAP folder are still
 read-only; no actual merger or mailbox export occurs. The regular scan without
 `--stage-history` does not create a database.
+
+
+## Offline historical import (v0.6.0)
+
+Requires the v0.5.4 staging database. No further Kleinanzeigen or IMAP access
+is necessary. The default run is read-only and recomputes the plan against
+the current live archive:
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py import-history --dry-run
+```
+
+To apply after reviewing the counts, stop the worker briefly and import:
+
+```sh
+docker compose stop archive
+docker compose run --rm --no-deps archive python /app/archive.py import-history --apply
+docker compose start archive
+```
+
+The command creates a timestamped SQLite backup alongside archive.sqlite3,
+validates source EML checksums and stages the following tables transactionally:
+
+- `history_mail`: all unique recognized email messages, retaining original or
+  provisional IDs, timestamps, provenance, and sender metadata.
+- `history_blobs` and `history_mail_attachments`: original MIME attachments,
+  content-addressed within the historical archive, independent of API attachments.
+- `history_dsgvo`: every takeout row with match status, linked or provisional
+  conversation group, and direction (unknown unless independently verified).
+- `archive_messages`: deduplicated API + mail view (native API rows take precedence
+  even if new API messages arrive later).
+- `archive_dsgvo_unresolved`: all non-exact takeout rows, including candidate
+  messages, overlaps, repeated keys and empty rows. These are kept separately
+  pending final export reconciliation; no direction is guessed.
+
+No original API row, snapshot or attachment is modified. All original EML
+variants and the source takeout stay in history.sqlite3; keep this file and
+the backup private. The same stage can be applied again without creating
+duplicate rows; a different stage is rejected to avoid mixing snapshots.
+Future API changes can be reflected in takeout match statuses by re-running
+the same stage. Empty API or mail rows are also included when checking
+possible same-minute overlaps, so the candidate counts may differ slightly
+from the earlier v0.5.4 comparison. IMAP writes and consolidated EML export
+are not enabled in this version.
