@@ -12,3 +12,7 @@ __pycache__/
 *.sqlite3*
 *.eml
 __pycache__/
+
+# Private GDPR takeouts
+takeout*.md
+import/

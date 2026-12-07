@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-VERSION = "0.4.2"
+VERSION = "0.5.0"
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def dump(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
@@ -215,4 +215,11 @@ def main():
             # Keep container alive without retrying until manually restarted.
             while True: time.sleep(3600)
         time.sleep(interval)
-if __name__=='__main__': main()
+if __name__=='__main__':
+    import sys
+    if len(sys.argv)>1:
+        if sys.argv[1]=='import-dsgvo':
+            from dsgvo import run
+            raise SystemExit(run(sys.argv[2:]))
+        raise SystemExit('Unknown command; use import-dsgvo --help')
+    main()

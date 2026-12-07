@@ -1,4 +1,4 @@
-# Kleinanzeigen Mail Sync — v0.4.2
+# Kleinanzeigen Mail Sync — v0.5.0
 Initial local archive, no IMAP writes. Unofficial API; automated account access may violate terms and lead to suspension. Reading chats may alter read status. Review upstream https://github.com/monkrel/kleinanzeigen-api before enabling. Authentication and sample payload fields were verified on a live account; full backup remains untested. API pagination and actual payload fields need validation; completeness is not guaranteed. Raw snapshots contain the library-returned data, not necessarily full server responses or attachment binaries.
 
 ## Unraid
@@ -31,3 +31,18 @@ Existing database is migrated additively. The first run scans all chats. Later r
 ## Startup diagnostics
 
 Each startup logs the application version, Git commit (injected by CI at build time), mode, effective scan intervals and attachment download setting. Local builds without the build argument show `unknown`. No credentials are logged. Compare the commit with the GitHub Actions run after pulling and recreating the container.
+
+## DSGVO comparison (v0.5.0)
+
+Place the private Markdown export next to archive.sqlite3 at /data/takeout.md.
+Never add this export to GitHub or the Docker build context. No API or IMAP access is performed by this command.
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py import-dsgvo /data/takeout.md --dry-run
+```
+
+If your database has a different filename, pass `--db /data/your-filename.sqlite`.
+Dry-run is the only supported mode in this release. The database is opened read-only; no tables are created or modified.
+The worker continues to archive live messages independently.
+
+The output contains aggregate counts only. Matching uses exact normalized ad title, role, text and UTC minute, with at least one shared message to link a conversation. Only unique reciprocal conversation matches and unique message keys are counted as matched. Duplicate keys, competing chat matches and empty texts are kept unresolved. No direction is guessed. `not_matched_messages` means nonempty rows without a verified match, not necessarily records missing from the archive; changed titles or text may prevent matching. `direction_*` refers only to matched rows. System events are counted as rows, not necessarily human messages. Empty rows may represent attachments or system events and are not automatically paired. No data is uploaded to an AI provider or external service. A later release will stage historical records and reconcile existing mail before IMAP writing is enabled.
