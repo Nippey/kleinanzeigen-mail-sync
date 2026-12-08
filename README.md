@@ -1,5 +1,47 @@
-# Kleinanzeigen Mail Sync — v0.5.2
-Initial local archive, no IMAP writes. Unofficial API; automated account access may violate terms and lead to suspension. Reading chats may alter read status. Review upstream https://github.com/monkrel/kleinanzeigen-api before enabling. Authentication and sample payload fields were verified on a live account; full backup remains untested. API pagination and actual payload fields need validation; completeness is not guaranteed. Raw snapshots contain the library-returned data, not necessarily full server responses or attachment binaries.
+# Kleinanzeigen Mail Sync
+
+**Current application version: 0.9.0.** A self-hosted, append-only archive
+for Kleinanzeigen conversations, including sent and received messages and
+available attachments. Designed for Docker Compose on Unraid and an existing
+IMAP mailbox (including Outlook conversation view).
+
+- Regularly archive API messages, conversation metadata, raw snapshots and
+  attachments in local SQLite/storage.
+- Recover older conversations from existing mail notifications and a
+  Kleinanzeigen GDPR (DSGVO) Markdown export.
+- Generate standard EML messages with original dates, attachment files,
+  stable message IDs and Outlook conversation headers.
+- Append only missing messages to an existing IMAP folder; preserve original
+  emails, avoid duplicates where identities can be established, and never
+  send emails via SMTP or propagate deletions.
+- Optionally perform the API backup and IMAP reconciliation automatically.
+
+> **Account and privacy warning:** This uses the unofficial
+> [kleinanzeigen-api](https://github.com/monkrel/kleinanzeigen-api).
+> Automated access may violate the service terms and result in account
+> restrictions or suspension. Reading conversations may affect read status.
+> Complete API pagination, all message types, and all historical formats
+> cannot be guaranteed. The service is not affiliated with Kleinanzeigen.
+> Keep credentials, personal messages and backups outside GitHub.
+
+## Deployment sequence
+
+1. [Start local API backup](#unraid) with `MODE=backup`.
+2. [Configure a server-side mail filter](#server-side-mail-filter-recommended)
+   so original incoming notifications already land in the archive folder.
+3. [Compare and stage historical data](#dsgvo-comparison-v050), then
+   [apply the historical import](#offline-historical-import-v060).
+4. [Generate a small EML preview](#consolidated-eml-preview-v070) and
+   [test in a separate IMAP folder](#isolated-outlook--imap-test-v071).
+5. [Review and apply the production IMAP plan](#production-mailbox-reconciliation-v080).
+6. [Enable automatic synchronization](#automatic-periodic-imap-synchronization-v090).
+
+The current full synchronization workflow expects the historical schema
+created by `import-history --apply`; staging currently requires a supported
+GDPR Markdown export. If you do not have one yet, run API backup in the
+meantime. Existing installations which already finished the import do not
+need another staging run. Only enable IMAP writes after the dry-run and
+test import have been reviewed.
 
 ## Unraid
 Create a GitHub repository named `kleinanzeigen-mail-sync` and upload the project files (including hidden directories). Set the default branch to `main`. The workflow in `.github/workflows/docker-build.yml` builds and tests the image and publishes it to GHCR on pushes to main or version tags. No personal credentials are required in GitHub Actions. Check the Actions tab for success. GHCR packages may initially be private even when the repository is public: explicitly change package visibility to public for anonymous pulls, or authenticate on Unraid with a read:packages token using `docker login ghcr.io`. Never put the token in Compose or GitHub.
@@ -8,28 +50,92 @@ In Unraid Compose Manager create a stack and paste `compose.yaml`, replacing `DE
 
 ```sh
 mkdir -p /mnt/user/appdata/kleinanzeigen-mail-sync/data/auth
-cp config.example.env /mnt/user/appdata/kleinanzeigen-mail-sync/config.env
+cp config.example.env /mnt/user/appdata/kleinanzeigen-mail-sync/config.env  # downloaded example; do not overwrite existing config
 chmod 600 /mnt/user/appdata/kleinanzeigen-mail-sync/config.env
 chown -R 99:100 /mnt/user/appdata/kleinanzeigen-mail-sync/data
 chmod 700 /mnt/user/appdata/kleinanzeigen-mail-sync/data /mnt/user/appdata/kleinanzeigen-mail-sync/data/auth
 docker compose pull
-docker compose run --rm archive kleinanzeigen-api login
+docker compose run --rm --no-deps archive kleinanzeigen-api login
 ```
-Open the printed URL in your browser and paste the resulting redirect URL into the local terminal, never GitHub or chat. Edit the external config.env locally: set ENABLE_LIVE_API=yes only if you accept the risk. Then `docker compose up -d` or start the stack in Compose Manager. `docker compose logs --tail=50 archive` shows counts, not messages. If an error occurs the worker waits for a manual restart. To stop: `docker compose down`.
+Open the printed URL in your browser and paste the resulting redirect URL into the local terminal, never GitHub or chat. Edit the external config.env locally: set ENABLE_LIVE_API=yes only if you accept the risk. Then `docker compose up -d` or start the stack in Compose Manager. `docker compose logs --tail=50 archive` shows counts, not messages. An API failure stops further API access attempts until a manual restart. An IMAP failure in sync mode pauses only IMAP writes; API backup continues. To stop: `docker compose down`.
 
 Data are stored outside the checkout in SQLite. Back up appdata securely; it contains private messages and authentication tokens. Restrict access to the Unraid share. Never commit the database, configuration or tokens. No ports are exposed. The container runs as UID 99/GID 100. The upstream version is pinned; transitive packages and base image are not digest-locked.
 
-## Legacy API-only preview
+## Configuration
 
-For the merged archive, use the consolidated EML preview described below instead.
+Set these variables in the private `config.env` mounted by Compose. See
+[`config.example.env`](config.example.env) for the initial template.
 
-Stop the stack, set OWN_EMAIL in external config, then `docker compose run --rm -e MODE=preview archive`. Generated EML files are under data/preview. This is NOT an IMAP comparison. Message IDs are read from raw.messageId; records without IDs remain in snapshots. Attachment metadata is saved; supported HTTPS attachment URLs are downloaded in backup mode. Pseudo-addresses use .invalid to prevent accidental sending. Outlook thread grouping is experimental. Preview EML does not yet embed attachments. IMAP writes and historical deduplication are intentionally disabled pending the GDPR export and real sample data. No messages are sent or deleted by this code.
+| Variable | Default / example | Purpose |
+| --- | --- | --- |
+| `MODE` | `backup` | Local backup only; `sync` enables the combined worker |
+| `ENABLE_LIVE_API` | `no` | Explicit opt-in to unofficial API access |
+| `INTERVAL_SECONDS` | `3600` | Worker cycle interval (minimum 900 seconds) |
+| `FULL_SCAN_SECONDS` | `86400` | Refresh unchanged conversations (minimum 3600 seconds) |
+| `DOWNLOAD_ATTACHMENTS` | `yes` | Download supported API attachments |
+| `IMAP_HOST` | your IMAP server | TLS IMAP host |
+| `IMAP_PORT` | `993` | TLS IMAP port |
+| `IMAP_USER`, `IMAP_PASSWORD` | private credentials | Mailbox login |
+| `IMAP_FOLDER` | e.g. `INBOX.Kleinanzeigen` | Exact existing archive mailbox name from IMAP LIST |
+| `OWN_EMAIL` | your email address | From/To identity in generated archive messages |
+| `ENABLE_IMAP_SYNC` | `no` | Explicit opt-in to automatic IMAP APPEND |
+| `IMAP_RECEIVED_DELAY_SECONDS` | `86400` | Wait for original incoming notifications (minimum 3600 seconds) |
+| `IMAP_MAX_AUTO_APPEND` | `50` | Maximum eligible API candidates per automatic cycle (1–500) |
+
+The IMAP folder must already exist. Never use INBOX itself or the temporary
+test folder as the production target. Use `scan-imap --list-folders` to
+find the exact server-side mailbox name. The display name in Outlook or
+Roundcube may be just "Kleinanzeigen".
+
+## Server-side mail filter (recommended)
+
+Route **all incoming Kleinanzeigen emails** to the same folder that
+`IMAP_FOLDER` points to. This includes chat notifications as well as
+system messages. A server-side delivery filter is preferable to an Outlook
+desktop rule: it runs even when Outlook, Roundcube, and your PC are closed.
+
+If your provider exposes the **Sieve / ManageSieve** plugin in Roundcube,
+open **Settings → Filters** (German: Einstellungen → Filter), make sure the
+filter set is active, and create:
+
+| Setting | Value |
+| --- | --- |
+| Filter name | Kleinanzeigen |
+| Match | From contains `kleinanzeigen.de` |
+| Action | Move message to the Kleinanzeigen folder |
+
+This also matches historical `ebay-kleinanzeigen.de` sender domains and
+addresses on Kleinanzeigen subdomains. A broad substring filter is a
+routing convenience, not proof of sender authenticity. If your provider
+supports a domain-aware rule, matching the relevant sender domains is
+more precise. Use **move**, not **copy**, to avoid leaving an extra copy in
+the inbox. Do not mark the original mails read unless that is your preference.
+
+Roundcube is the configuration UI; the actual Sieve filter runs on the mail
+server on delivery. Availability depends on your mail provider. If the
+Filters menu is absent, look for mailbox filters / Sieve in the hosting
+administration panel or ask the provider. See the
+[Roundcube ManageSieve documentation](https://github.com/roundcube/roundcubemail/blob/master/plugins/managesieve/helpdocs/en_US/settings-filters.rst).
+
+Move existing notifications to the target folder before the first history
+scan. Delivery filters normally affect future arrivals only. Verify a new
+notification arrives directly in the target folder, then run
+`sync-imap --dry-run` after the historical import.
+
+The production scanner ignores unrelated mail (reported as `other`),
+including ordinary system notifications from other sender domains. A mail
+from the recognized notification domains (`mail.kleinanzeigen.de` or
+`mail.ebay-kleinanzeigen.de`) with unrecognized identity headers, or malformed
+generated archive headers, blocks IMAP writes rather than risking duplicates.
+System messages do not need to be removed from the folder. The receiving
+delay is additional protection against late notifications, not a guarantee
+of atomic deduplication.
 
 ## Update
-After a successful GitHub Actions run: `docker compose pull` then `docker compose up -d`. For reproducible deployments, replace `latest` with a published version tag or image digest. Inspect changes before deploying. Do not enable an unattended update mechanism for this service.
+After a successful GitHub Actions run: `docker compose pull` then `docker compose up -d --force-recreate`. For reproducible deployments, replace `latest` with a published commit/tag or image digest. Inspect changes before deploying. Do not enable an unattended update mechanism for this service.
 
 ## v0.4 incremental backup
-Existing database is migrated additively. The first run scans all chats. Later runs skip chats with unchanged latest-message fingerprints until FULL_SCAN_SECONDS (default 86400) has elapsed since their last fetch. Missing fingerprints trigger full fetches. No remote deletes are propagated. Existing configs require no changes. DOWNLOAD_ATTACHMENTS defaults to yes; set no to disable binary downloads. Files are stored by SHA-256 under data/attachments; metadata and links reside in SQLite. Only direct HTTPS kleinanzeigen.de URLs are accepted; redirects, HTML and files over 50 MiB are rejected. Authenticated requests use the library headers only for the exact api.kleinanzeigen.de and gateway.kleinanzeigen.de hosts; redirects are refused. gatewayUrl is preferred, with url as fallback for HTTP errors other than transient server/rate-limit errors. Pending attachments in visible chats are retried on subsequent runs using fresh chat metadata. The two authenticated endpoints were verified on one live JPEG; the integrated downloader has only been tested offline. No IMAP writes.
+Existing database is migrated additively. The first run scans all chats. Later runs skip chats with unchanged latest-message fingerprints until FULL_SCAN_SECONDS (default 86400) has elapsed since their last fetch. Missing fingerprints trigger full fetches. No remote deletes are propagated. Existing configs require no changes. DOWNLOAD_ATTACHMENTS defaults to yes; set no to disable binary downloads. Files are stored by SHA-256 under data/attachments; metadata and links reside in SQLite. Only direct HTTPS kleinanzeigen.de URLs are accepted; redirects, HTML and files over 50 MiB are rejected. Authenticated requests use the library headers only for the exact api.kleinanzeigen.de and gateway.kleinanzeigen.de hosts; redirects are refused. gatewayUrl is preferred, with url as fallback for HTTP errors other than transient server/rate-limit errors. Pending attachments in visible chats are retried on subsequent runs using fresh chat metadata. Both authenticated endpoints and the integrated downloader were successfully tested with live attachments. API-only backup never writes to IMAP.
 
 ## Startup diagnostics
 
@@ -38,6 +144,7 @@ Each startup logs the application version, Git commit (injected by CI at build t
 ## DSGVO comparison (v0.5.0)
 
 Place the private Markdown export next to archive.sqlite3 at /data/takeout.md.
+Make it readable by the container user (UID 99/GID 100 on Unraid) and restrict access to the file.
 Never add this export to GitHub or the Docker build context. No API or IMAP access is performed by this command.
 
 ```sh
@@ -45,10 +152,10 @@ docker compose run --rm --no-deps archive python /app/archive.py import-dsgvo /d
 ```
 
 If your database has a different filename, pass `--db /data/your-filename.sqlite`.
-Dry-run is the only supported mode in this release. The database is opened read-only; no tables are created or modified.
+This comparison command is read-only; use import-history for the actual historical import. The database is opened read-only; no tables are created or modified.
 The worker continues to archive live messages independently.
 
-The output contains aggregate counts only. Matching uses exact normalized ad title, role, text and UTC minute, with at least one shared message to link a conversation. Only unique reciprocal conversation matches and unique message keys are counted as matched. Duplicate keys, competing chat matches and empty texts are kept unresolved. No direction is guessed. `not_matched_messages` means nonempty rows without a verified match, not necessarily records missing from the archive; changed titles or text may prevent matching. `direction_*` refers only to matched rows. System events are counted as rows, not necessarily human messages. Empty rows may represent attachments or system events and are not automatically paired. No data is uploaded to an AI provider or external service. A later release will stage historical records and reconcile existing mail before IMAP writing is enabled.
+The output contains aggregate counts only. Matching uses exact normalized ad title, role, text and UTC minute, with at least one shared message to link a conversation. Only unique reciprocal conversation matches and unique message keys are counted as matched. Duplicate keys, competing chat matches and empty texts are kept unresolved. No direction is guessed. `not_matched_messages` means nonempty rows without a verified match, not necessarily records missing from the archive; changed titles or text may prevent matching. `direction_*` refers only to matched rows. System events are counted as rows, not necessarily human messages. Empty rows may represent attachments or system events and are not automatically paired. No data is uploaded to an AI provider or external service. Continue with historical staging and import below before enabling IMAP writes.
 
 ## Read-only IMAP comparison (v0.5.1)
 
@@ -61,7 +168,7 @@ docker compose run --rm --no-deps archive python /app/archive.py scan-imap
 
 Use the exact IMAP folder name (ASCII or modified UTF-7 as returned by LIST); optionally override with --folder. The scanner selects one folder read-only and fetches matching sender domains with BODY.PEEK[] (does not mark messages read). It scans candidates up to 25 MiB each and prints counts only, except explicit folder listing. No links are opened, no attachments or messages are saved, and no IMAP or database writes are performed. Offline testing: scan-imap --eml file1.eml file2.eml --db /data/archive.sqlite3 --takeout /data/takeout.md.
 
-Recognizes the supplied legacy and current Kleinanzeigen direct-body and wrapped notification templates. Unknown subjects, unsupported templates and other sender domains remain unrecognized. Since v0.5.3, specific historical relay messages with neither custom ID are counted separately (see below). Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; actual historical import remains disabled.
+Recognizes the supplied legacy and current Kleinanzeigen direct-body and wrapped notification templates. Unknown subjects, unsupported templates and other sender domains remain unrecognized. Since v0.5.3, specific historical relay messages with neither custom ID are counted separately (see below). Header IDs identify notifications, exact UUIDv1 timestamps close to the mail date are used for strict text/minute matching. Existing API records take precedence. Empty messages are not paired by text. The combined comparison is in memory only. Mail subject truncation, other templates, changed titles, system messages or missing IDs may prevent matches. The scan is diagnostic; the separate import-history command applies staged historical data.
 
 ### Unrecognized notification diagnostics (v0.5.2)
 
@@ -159,8 +266,7 @@ duplicate rows; a different stage is rejected to avoid mixing snapshots.
 Future API changes can be reflected in takeout match statuses by re-running
 the same stage. Empty API or mail rows are also included when checking
 possible same-minute overlaps, so the candidate counts may differ slightly
-from the earlier v0.5.4 comparison. IMAP writes and consolidated EML export
-are not enabled in this version.
+from the earlier v0.5.4 comparison. This import itself does not write to IMAP; continue with the EML preview and production reconciliation below.
 
 ## Consolidated EML preview (v0.7.0)
 
@@ -218,7 +324,7 @@ for another attempt. The test only uses IMAP APPEND, never sends email,
 deletes messages, changes existing flags or modifies archive.sqlite3.
 In Outlook, enable conversation view and inspect the new folder, checking
 thread separation, chronological order, sender/recipient and attachments.
-Production synchronization is still locked until the test has been verified.
+After verifying the test in your mail client, continue with the production reconciliation below. The test folder contains copies only and may be deleted after verification.
 
 ## Production mailbox reconciliation (v0.8.0)
 
@@ -248,7 +354,13 @@ Missing attachments, potential overlaps and unrecognized notifications are
 handled conservatively; the latter block apply. A live mailbox scan and
 local backup can advance between runs.
 
-Once the plan has been reviewed, `--apply --plan-id <ID>` re-scans the mailbox
+Once the plan has been reviewed, use the actual `plan_id` from your own dry-run:
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py sync-imap --apply --plan-id YOUR_PLAN_ID
+```
+
+The command re-scans the mailbox
 and refuses a changed plan, an unrecognized notification, or invalid generated
 headers. A local lock excludes simultaneous apply processes. Before each
 APPEND, generated Message-ID and native message ID are rechecked with IMAP
@@ -258,8 +370,10 @@ There is no atomic deduplication guarantee for a notification arriving
 between the final check and APPEND, or after APPEND; the delay minimizes this.
 A failed run can leave acknowledged APPENDs; re-run dry-run before applying.
 
-Automatic background IMAP writing is not yet enabled; MODE=backup remains
-unchanged.
+Run another dry-run after applying. Ideally `to_append` is zero,
+`apply_blocked` is false, and the original and generated counts account for
+all eligible archive messages. A few rows may remain deliberately deferred.
+Only then enable the automatic worker.
 
 ## Automatic periodic IMAP synchronization (v0.9.0)
 
@@ -302,3 +416,61 @@ docker compose logs -f archive
 Look for `Automatic IMAP sync: enabled` and `IMAP automatic result:` in logs.
 To disable IMAP writing, change MODE back to backup and recreate the container.
 No SMTP connection is used.
+
+## Data retention, cleanup and backups
+
+After successful historical import, production reconciliation, and Outlook
+test, temporary diagnostics and previews can be removed. The production worker
+does not require them or the standalone GDPR Markdown file.
+
+| Path under `data/` | Retention | Purpose |
+| --- | --- | --- |
+| `archive.sqlite3` | **Keep** | Main archive, API snapshots, history tables, attachment metadata |
+| `attachments/` | **Keep** | API attachment binaries, named by SHA-256 |
+| `auth/` | **Keep private** | Kleinanzeigen login/token storage |
+| `history.sqlite3` | **Keep as original source archive** | Staged EMLs with original headers, MIME attachments and original GDPR Markdown; not required for ongoing sync but needed to re-run historical reconciliation |
+| `archive.sqlite3.before-history-*.bak` | Keep at least until verified; optionally move to secure backup storage | SQLite backup taken before history import |
+| `imap-sync.lock` | **Keep** | Shared lock for manual and automatic IMAP writes; never remove during operation |
+| `mail-diagnostics/` | Optional cleanup | Private diagnostic EML samples |
+| `preview/` | Optional cleanup | Generated local EML previews |
+| `takeout.md` | Optional cleanup **after verifying history.sqlite3 contains the original export** | Standalone GDPR source; needed for a new staging/diagnostic run |
+
+The isolated IMAP test folder (`INBOX.Kleinanzeigen-Test-*`) may also be
+deleted manually after testing. Do not delete the production folder.
+Keep a secure regular backup of the remaining persistent data and private
+config.env. For a file-level copy of SQLite databases, stop the worker and
+ensure no manual import or sync command is running, or use SQLite's backup
+API. Resume the worker after the backup. Do not store these files in GitHub:
+they contain private conversations and possibly credentials.
+
+## Troubleshooting
+
+- **Update not visible:** compare the startup version and Git commit to the
+  successful Actions build; pull and recreate, rather than only restarting
+  the old container.
+- **IMAP sync paused:** read the aggregate `IMAP automatic result`, use
+  `sync-imap --dry-run` to inspect the plan; resolve unknown headers or a
+  large backlog before restarting. API backup continues in the meantime.
+- **Duplicates or delayed notifications:** check server-side routing first;
+  original mails should land directly in the target folder. Do not manually
+  edit identity headers or delete underlying SQLite records.
+- **Missing attachment:** pending API downloads are retried on later scans;
+  messages whose attachments are missing are deferred from IMAP append.
+- **Disable automatic IMAP writes:** set `MODE=backup` and
+  `ENABLE_IMAP_SYNC=no`, then recreate the container. Existing IMAP mails
+  remain unchanged.
+
+The old `MODE=preview` is an API-only legacy exporter without history or
+embedded attachments. Use `preview-mail` for current consolidated previews.
+
+## Development
+
+Run the offline unit tests from a repository checkout:
+
+```sh
+python3 -m unittest -v
+```
+
+Tests use synthetic data, not a live Kleinanzeigen account or IMAP mailbox.
+GitHub Actions also builds the container and runs an offline smoke test
+before publishing its image.
