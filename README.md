@@ -192,3 +192,30 @@ address is used. All synthetic addresses use the reserved .invalid domain
 to avoid accidental delivery. Actual Outlook grouping must be verified in
 a test folder before enabling production import. Existing notifications are
 not altered. No IMAP write is enabled by this command.
+
+## Isolated Outlook / IMAP test (v0.7.1)
+
+Use the exact output directory of a small consolidated preview (maximum
+250 messages and 100 MiB). Validate it locally first:
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py test-imap --preview /data/preview/preview-EXAMPLE
+```
+
+With the same directory and an explicit `--apply`, the command creates a new
+`INBOX.Kleinanzeigen-Test-EXAMPLE` folder, appends the preview EMLs as read,
+preserves their original internal dates and subscribes the folder if supported.
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py test-imap --preview /data/preview/preview-EXAMPLE --apply
+```
+
+TLS is verified; the existing IMAP credentials are read from config.env.
+The production folder is not selected or modified. The command refuses an
+existing test folder instead of risking duplicate messages. A stopped
+upload may leave a partially populated test folder; create a fresh preview
+for another attempt. The test only uses IMAP APPEND, never sends email,
+deletes messages, changes existing flags or modifies archive.sqlite3.
+In Outlook, enable conversation view and inspect the new folder, checking
+thread separation, chronological order, sender/recipient and attachments.
+Production synchronization is still locked until the test has been verified.
