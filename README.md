@@ -19,7 +19,10 @@ Open the printed URL in your browser and paste the resulting redirect URL into t
 
 Data are stored outside the checkout in SQLite. Back up appdata securely; it contains private messages and authentication tokens. Restrict access to the Unraid share. Never commit the database, configuration or tokens. No ports are exposed. The container runs as UID 99/GID 100. The upstream version is pinned; transitive packages and base image are not digest-locked.
 
-## Local preview
+## Legacy API-only preview
+
+For the merged archive, use the consolidated EML preview described below instead.
+
 Stop the stack, set OWN_EMAIL in external config, then `docker compose run --rm -e MODE=preview archive`. Generated EML files are under data/preview. This is NOT an IMAP comparison. Message IDs are read from raw.messageId; records without IDs remain in snapshots. Attachment metadata is saved; supported HTTPS attachment URLs are downloaded in backup mode. Pseudo-addresses use .invalid to prevent accidental sending. Outlook thread grouping is experimental. Preview EML does not yet embed attachments. IMAP writes and historical deduplication are intentionally disabled pending the GDPR export and real sample data. No messages are sent or deleted by this code.
 
 ## Update
@@ -158,3 +161,34 @@ the same stage. Empty API or mail rows are also included when checking
 possible same-minute overlaps, so the candidate counts may differ slightly
 from the earlier v0.5.4 comparison. IMAP writes and consolidated EML export
 are not enabled in this version.
+
+## Consolidated EML preview (v0.7.0)
+
+After applying the history import, create a local preview using the configured
+`OWN_EMAIL` (your own mail address). This command reads the archive in a
+consistent read-only transaction and does not connect to Kleinanzeigen or IMAP.
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py preview-mail --limit-chats 3
+```
+
+Omit `--limit-chats 3` to export the complete preview. Each run creates a
+new private directory under `/data/preview`, with one hashed subdirectory
+per conversation and chronological EML files. The JSON report identifies the
+directory and reports counts without exposing message contents.
+
+The preview combines native API and historical mail rows, includes original
+available attachments from both stores (deduplicated per message by SHA256),
+and includes unmatched GDPR candidates in linked or provisional conversations.
+It excludes exact matches, possible overlaps, repeated keys, ambiguous and
+empty GDPR rows; none are deleted. Newly observed API messages in a candidate's
+minute also suppress that candidate until reconciliation is refreshed.
+Unknown directions and minute-precision timestamps are marked explicitly.
+
+Each conversation has a consistent title, a deterministic Thread-Index root,
+Message-ID, In-Reply-To and References headers. Native counterpart IDs are
+used when available and unambiguous; otherwise a chat-specific synthetic
+address is used. All synthetic addresses use the reserved .invalid domain
+to avoid accidental delivery. Actual Outlook grouping must be verified in
+a test folder before enabling production import. Existing notifications are
+not altered. No IMAP write is enabled by this command.
