@@ -219,3 +219,44 @@ deletes messages, changes existing flags or modifies archive.sqlite3.
 In Outlook, enable conversation view and inspect the new folder, checking
 thread separation, chronological order, sender/recipient and attachments.
 Production synchronization is still locked until the test has been verified.
+
+## Production mailbox reconciliation (v0.8.0)
+
+The successful Outlook test can be followed by a production dry-run. Set
+`IMAP_FOLDER` to the exact existing archive folder, e.g.
+`INBOX.Kleinanzeigen` (never INBOX or the test folder). No folder is created.
+The dry-run opens the folder read-only, scans only relevant headers using
+UID FETCH BODY.PEEK, and compares native Kleinanzeigen IDs, historical
+synthetic IDs and already generated archive Message-IDs.
+
+```sh
+docker compose run --rm --no-deps archive python /app/archive.py sync-imap --dry-run
+```
+
+The report contains aggregate counts and a plan ID only. Existing original
+notifications are preserved unchanged; references to them use their actual
+RFC Message-ID. Their original subject and threading headers may differ
+from generated copies, so Outlook may not group every original notification
+with the generated thread.
+
+Only missing API messages and eligible GDPR candidates are planned for
+APPEND. Mail-only historical records absent from the folder are deferred for
+review (they may have been intentionally moved). Incoming and unknown-direction
+recent messages are delayed by 24 hours by default to allow notifications to
+arrive. `IMAP_RECEIVED_DELAY_SECONDS` can change this (minimum 3600 seconds).
+Missing attachments, potential overlaps and unrecognized notifications are
+handled conservatively; the latter block apply. A live mailbox scan and
+local backup can advance between runs.
+
+Once the plan has been reviewed, `--apply --plan-id <ID>` re-scans the mailbox
+and refuses a changed plan, an unrecognized notification, or invalid generated
+headers. A local lock excludes simultaneous apply processes. Before each
+APPEND, generated Message-ID and native message ID are rechecked with IMAP
+SEARCH. Messages are appended as read with original INTERNALDATE. No SMTP,
+deletion, move, modification of original mail or archive DB write is used.
+There is no atomic deduplication guarantee for a notification arriving
+between the final check and APPEND, or after APPEND; the delay minimizes this.
+A failed run can leave acknowledged APPENDs; re-run dry-run before applying.
+
+Automatic background IMAP writing is not yet enabled; MODE=backup remains
+unchanged.
