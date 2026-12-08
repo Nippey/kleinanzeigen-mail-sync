@@ -101,3 +101,53 @@ class ImapSyncTest(unittest.TestCase):
             self.assertEqual(stats['skipped_recheck'],1)
             self.assertEqual(server.append.call_count,1)
             db.close()
+
+    def test_auto_defers_historical_dsgvo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db=archive.db_open(Path(tmp)/'archive.sqlite3')
+            for stmt in history_merge.SCHEMA:
+                db.execute(stmt)
+            dt='2026-01-01T10:00:00+00:00'
+            db.execute('INSERT INTO history_dsgvo VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+                       ('sid',0,0,'Title','SELLER',dt,dt,'Old',
+                        'unlinked_chat','dsgvo:chat',None,'unknown'))
+            now=datetime(2026,1,5,tzinfo=timezone.utc)
+            manual,_=imap_sync.plan(db,{}, {},now,86400,'INBOX.Kleinanzeigen')
+            auto,counts=imap_sync.plan(db,{}, {},now,86400,'INBOX.Kleinanzeigen',automatic=True)
+            self.assertEqual(len(manual),1)
+            self.assertEqual(auto,[])
+            self.assertEqual(counts['historical_dsgvo_deferred'],1)
+            db.close()
+
+    def test_auto_requires_opt_in(self):
+        with patch.dict('os.environ',{'ENABLE_IMAP_SYNC':'no'}):
+            with self.assertRaises(ValueError):
+                imap_sync.execute_sync('/unused','/unused',{},apply=True,automatic=True)
+
+    def test_auto_cap_and_normal_execution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            dbpath=root/'archive.sqlite3'
+            archive.db_open(dbpath).close()
+            env={'ENABLE_IMAP_SYNC':'yes','IMAP_FOLDER':'INBOX.Kleinanzeigen',
+                 'IMAP_HOST':'example.org','IMAP_USER':'user','IMAP_PASSWORD':'pass',
+                 'IMAP_MAX_AUTO_APPEND':'1','OWN_EMAIL':'own@example.org'}
+            with patch.dict('os.environ',env), \
+                 patch.object(imap_sync.imaplib,'IMAP4_SSL') as connect, \
+                 patch.object(imap_sync,'mailbox_snapshot',
+                    return_value=({}, {}, {'unrecognized_notification':0,'invalid_generated':0})), \
+                 patch.object(imap_sync,'plan',return_value=([1,2],{})) as plan, \
+                 patch.object(imap_sync,'build_messages',return_value=[]) as build, \
+                 patch.object(imap_sync,'append_pending') as append:
+                server=connect.return_value.__enter__.return_value
+                server.login.return_value=('OK',[b'logged in'])
+                result={'appended':0}
+                with self.assertRaises(ValueError):
+                    imap_sync.execute_sync(dbpath,root,result,apply=True,automatic=True)
+                self.assertEqual(result['block_reason'],'automatic_batch_limit')
+                build.assert_not_called()
+                append.assert_not_called()
+                plan.return_value=([],{})
+                imap_sync.execute_sync(dbpath,root,{'appended':0},apply=True,automatic=True)
+                self.assertTrue(plan.call_args.kwargs['automatic'])
+                append.assert_called_once()

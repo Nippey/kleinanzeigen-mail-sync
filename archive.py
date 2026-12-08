@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def dump(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
@@ -178,8 +178,8 @@ def make_mail(cid,mid,c,m,own,root,previous):
     return e,d
 
 def export(db,mode):
-    # Intentionally locked until historical reconciliation is implemented.
-    if mode=='sync': raise RuntimeError('IMAP writes disabled in initial release')
+    # Legacy API-only local preview; use preview-mail for the merged archive.
+    if mode!='preview': raise ValueError('Unsupported local preview mode')
     own=os.environ['OWN_EMAIL']; folder=Path('/data/preview'); folder.mkdir(exist_ok=True)
     for (cid,) in db.execute('SELECT DISTINCT chat FROM messages'):
         rows=[(mid,json.loads(c),json.loads(m)) for mid,c,m in db.execute('SELECT id,meta,payload FROM messages WHERE chat=?',(cid,))]
@@ -192,12 +192,29 @@ def export(db,mode):
             except ValueError: logging.warning('Skipping unsupported message'); continue
             (folder/(digest(cid+'\0'+mid)+'.eml')).write_bytes(e.as_bytes()); previous=str(e['Message-ID'])
 
+def backup_cycle(db,sync_enabled):
+    # The existing API failure handling remains in main. A separate IMAP
+    # failure pauses only writes and must not interrupt local preservation.
+    backup(db)
+    if sync_enabled:
+        try:
+            from imap_sync import automatic_sync
+            automatic_sync()
+        except Exception as e:
+            logging.error('IMAP sync paused (%s); API backup continues. Review dry-run and restart to resume.',
+                          type(e).__name__)
+            return False
+    return sync_enabled
+
 def main():
     logging.info('Kleinanzeigen Mail Sync v%s', VERSION)
     logging.info('Git commit: %s', os.getenv('BUILD_REVISION', 'unknown'))
     mode=os.getenv('MODE','backup'); interval=max(900,int(os.getenv('INTERVAL_SECONDS','3600')))
-    if mode not in ('backup','preview','sync') or mode=='sync': raise SystemExit('Unsupported mode: IMAP writes locked')
-    if mode=='backup' and os.getenv('ENABLE_LIVE_API')!='yes': raise SystemExit('Live API disabled; review README')
+    if mode not in ('backup','preview','sync'): raise SystemExit('Unsupported mode')
+    if mode in ('backup','sync') and os.getenv('ENABLE_LIVE_API')!='yes': raise SystemExit('Live API disabled; review README')
+    if mode=='sync' and os.getenv('ENABLE_IMAP_SYNC')!='yes': raise SystemExit('Automatic IMAP writes disabled; review README')
+    sync_enabled=mode=='sync'
+    logging.info('Automatic IMAP sync: %s','enabled' if sync_enabled else 'disabled')
     logging.info('Mode: %s', mode)
     logging.info('Sync interval: %d seconds', interval)
     logging.info('Full scan interval: %d seconds', max(3600,int(os.getenv('FULL_SCAN_SECONDS','86400'))))
@@ -205,7 +222,7 @@ def main():
     db=db_open('/data/archive.sqlite3')
     while True:
         try:
-            if mode=='backup': backup(db)
+            if mode in ('backup','sync'): sync_enabled=backup_cycle(db,sync_enabled)
             else: export(db,mode); return
         except Exception as e:
             logging.error('Operation failed (%s); stopped to avoid repeated access attempts',type(e).__name__)

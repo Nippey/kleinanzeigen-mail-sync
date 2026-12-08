@@ -260,3 +260,45 @@ A failed run can leave acknowledged APPENDs; re-run dry-run before applying.
 
 Automatic background IMAP writing is not yet enabled; MODE=backup remains
 unchanged.
+
+## Automatic periodic IMAP synchronization (v0.9.0)
+
+After a successful manual production import and a clean dry-run, update the
+private Unraid config.env (replace the existing MODE setting):
+
+```dotenv
+MODE=sync
+ENABLE_LIVE_API=yes
+ENABLE_IMAP_SYNC=yes
+IMAP_FOLDER=INBOX.Kleinanzeigen
+INTERVAL_SECONDS=3600
+IMAP_RECEIVED_DELAY_SECONDS=86400
+IMAP_MAX_AUTO_APPEND=50
+```
+
+Keep your existing IMAP credentials, OWN_EMAIL and other settings. Recreate
+the container to load the updated env file. The worker first completes its
+normal API backup, then reconciles the IMAP folder and appends missing API
+messages only. Historical GDPR candidates and missing mail-only history
+are not automatically re-imported; use the manual reviewed plan if needed.
+Old API messages removed from the target folder may be restored by automatic
+sync, because the archive is the source of truth. No original mail is
+modified or deleted. New incoming/unknown messages have the configured delay
+(24 hours by default); sent messages are eligible immediately.
+
+The automatic cycle fails closed if unrecognized notifications or invalid
+generated headers occur, or if more than IMAP_MAX_AUTO_APPEND candidates
+(default 50, valid range 1–500) are eligible. The same lock and final duplicate
+checks as manual apply are used. Any IMAP error pauses automatic IMAP writes
+until a container restart; the API backup continues. Inspect logs and use a
+manual dry-run to investigate or apply a reviewed larger backlog.
+
+```sh
+docker compose pull
+docker compose up -d --force-recreate
+docker compose logs -f archive
+```
+
+Look for `Automatic IMAP sync: enabled` and `IMAP automatic result:` in logs.
+To disable IMAP writing, change MODE back to backup and recreate the container.
+No SMTP connection is used.

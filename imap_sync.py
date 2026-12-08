@@ -117,7 +117,7 @@ def existing_id(items):
     return None
 
 
-def plan(db,found,minutes,now,delay_seconds,folder):
+def plan(db,found,minutes,now,delay_seconds,folder,automatic=False):
     groups,stats=preview.load_groups(db)
     counts=Counter({'available_messages':sum(map(len,groups.values())),
                     'available_conversations':len(groups),'already_original':0,
@@ -135,6 +135,9 @@ def plan(db,found,minutes,now,delay_seconds,folder):
             if items:
                 counts['already_original' if any(k!='generated' for k,_ in items) else 'already_generated']+=1
                 current=existing_id(items)
+            elif automatic and row['source']=='dsgvo':
+                counts['historical_dsgvo_deferred']+=1
+                continue
             elif row['source']=='dsgvo' and row['dt'].replace(second=0,microsecond=0) in minutes.get(chat,set()):
                 counts['deferred_possible_overlap']+=1
                 continue
@@ -199,6 +202,67 @@ def append_pending(server,folder,pending,counts):
         counts['appended']+=1
 
 
+def execute_sync(db_path,attachment_folder,result,*,apply=False,expected_plan=None,automatic=False):
+    """One reconciliation cycle. The same lock protects manual and automatic append."""
+    if automatic and (not apply or os.getenv('ENABLE_IMAP_SYNC')!='yes'):
+        raise ValueError('Automatic IMAP writes not enabled')
+    # Mandatory explicit folder setting, never default to INBOX.
+    folder=os.environ['IMAP_FOLDER']
+    if folder.casefold() in ('inbox','') or 'kleinanzeigen-test-' in folder.casefold():
+        raise ValueError('Specify the production archive folder')
+    host,user,password=(os.environ.get(k,'') for k in ('IMAP_HOST','IMAP_USER','IMAP_PASSWORD'))
+    if not all((host,user,password)):
+        raise ValueError('Incomplete IMAP settings')
+    delay=max(3600,int(os.getenv('IMAP_RECEIVED_DELAY_SECONDS','86400')))
+    max_auto=int(os.getenv('IMAP_MAX_AUTO_APPEND','50')) if automatic else None
+    if automatic and not 1<=max_auto<=500:
+        raise ValueError('Invalid automatic append limit')
+    lock_path=Path(db_path).with_name('imap-sync.lock')
+    with (lock_path.open('a') if apply else nullcontext()) as lock:
+        if lock:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with imaplib.IMAP4_SSL(host,int(os.getenv('IMAP_PORT','993')),
+                ssl_context=ssl.create_default_context(),timeout=60) as server:
+            mail_scan.ok(server.login(user,password))
+            found,minutes,scan=mailbox_snapshot(server,folder)
+            result['mailbox']=scan
+            with closing(ro(db_path)) as db:
+                db.execute('BEGIN')
+                candidates,counts=plan(db,found,minutes,datetime.now(timezone.utc),delay,folder,
+                                       automatic=automatic)
+                # Refuse a large automatic backlog before holding many attachments in memory.
+                if automatic and len(candidates)>max_auto:
+                    result['plan']=dict(counts)
+                    result['automatic_candidates']=len(candidates)
+                    result['apply_blocked']=True
+                    result['block_reason']='automatic_batch_limit'
+                    raise ValueError('Automatic batch limit exceeded; review manual dry-run')
+                pending=build_messages(db,candidates,Path(attachment_folder),os.environ['OWN_EMAIL'],counts)
+            result['plan']=dict(counts)
+            result['plan_id']=plan_id(folder,pending)
+            result['received_delay_seconds']=delay
+            blocked=bool(scan['unrecognized_notification'] or scan['invalid_generated'])
+            result['apply_blocked']=blocked
+            if blocked:
+                result['block_reason']='unrecognized_or_invalid_mail'
+            if apply:
+                if blocked or (not automatic and expected_plan!=result['plan_id']):
+                    raise ValueError('Plan changed or unrecognized mail; run dry-run again')
+                result['skipped_recheck']=0
+                append_pending(server,folder,pending,result)
+
+
+def automatic_sync(db_path='/data/archive.sqlite3',attachment_folder='/data/attachments'):
+    """Print counts only, and propagate errors so the worker pauses IMAP writes."""
+    import logging
+    result={'mode':'automatic','appended':0}
+    try:
+        execute_sync(db_path,attachment_folder,result,apply=True,automatic=True)
+    finally:
+        logging.info('IMAP automatic result: %s',json.dumps(result,ensure_ascii=True))
+    return result
+
+
 def run(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--db',default='/data/archive.sqlite3')
@@ -211,37 +275,7 @@ def run(argv=None):
         parser.error('--apply requires --plan-id from the dry-run')
     result={'mode':'apply' if args.apply else 'dry-run','appended':0}
     try:
-        # Mandatory explicit folder setting, never default to INBOX.
-        folder=os.environ['IMAP_FOLDER']
-        if folder.casefold() in ('inbox','') or 'kleinanzeigen-test-' in folder.casefold():
-            raise ValueError('Specify the production archive folder')
-        host,user,password=(os.environ.get(k,'') for k in ('IMAP_HOST','IMAP_USER','IMAP_PASSWORD'))
-        if not all((host,user,password)):
-            raise ValueError('Incomplete IMAP settings')
-        delay=max(3600,int(os.getenv('IMAP_RECEIVED_DELAY_SECONDS','86400')))
-        lock_path=Path(args.db).with_name('imap-sync.lock')
-        with (lock_path.open('a') if args.apply else nullcontext()) as lock:
-            if lock:
-                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-            with imaplib.IMAP4_SSL(host,int(os.getenv('IMAP_PORT','993')),
-                    ssl_context=ssl.create_default_context(),timeout=60) as server:
-                mail_scan.ok(server.login(user,password))
-                found,minutes,scan=mailbox_snapshot(server,folder)
-                result['mailbox']=scan
-                with closing(ro(args.db)) as db:
-                    db.execute('BEGIN')
-                    candidates,counts=plan(db,found,minutes,datetime.now(timezone.utc),delay,folder)
-                    pending=build_messages(db,candidates,Path(args.attachments),os.environ['OWN_EMAIL'],counts)
-                result['plan']=dict(counts)
-                result['plan_id']=plan_id(folder,pending)
-                result['received_delay_seconds']=delay
-                blocked=bool(scan['unrecognized_notification'] or scan['invalid_generated'])
-                result['apply_blocked']=blocked
-                if args.apply:
-                    if blocked or args.plan_id!=result['plan_id']:
-                        raise ValueError('Plan changed or unrecognized mail; run dry-run again')
-                    result['skipped_recheck']=0
-                    append_pending(server,folder,pending,result)
+        execute_sync(args.db,args.attachments,result,apply=args.apply,expected_plan=args.plan_id)
         print(json.dumps(result,indent=2))
     except (OSError,ValueError,TypeError,KeyError,AttributeError,RuntimeError,sqlite3.Error,imaplib.IMAP4.error) as error:
         result['error']=type(error).__name__
