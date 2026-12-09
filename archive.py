@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def dump(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
@@ -214,6 +214,8 @@ def main():
     if mode in ('backup','sync') and os.getenv('ENABLE_LIVE_API')!='yes': raise SystemExit('Live API disabled; review README')
     if mode=='sync' and os.getenv('ENABLE_IMAP_SYNC')!='yes': raise SystemExit('Automatic IMAP writes disabled; review README')
     sync_enabled=mode=='sync'
+    ads_enabled=mode in ('backup','sync') and os.getenv('ADS_ARCHIVE_ENABLED')=='yes'
+    logging.info('Ad archive: %s','enabled' if ads_enabled else 'disabled')
     logging.info('Automatic IMAP sync: %s','enabled' if sync_enabled else 'disabled')
     logging.info('Mode: %s', mode)
     logging.info('Sync interval: %d seconds', interval)
@@ -222,7 +224,15 @@ def main():
     db=db_open('/data/archive.sqlite3')
     while True:
         try:
-            if mode in ('backup','sync'): sync_enabled=backup_cycle(db,sync_enabled)
+            if mode in ('backup','sync'):
+                sync_enabled=backup_cycle(db,sync_enabled)
+                if ads_enabled:
+                    try:
+                        from ads_archive import backup as backup_ads
+                        backup_ads()
+                    except Exception as e:
+                        logging.error('Ad archive paused (%s); message backup continues. Restart to resume.',type(e).__name__)
+                        ads_enabled=False
             else: export(db,mode); return
         except Exception as e:
             logging.error('Operation failed (%s); stopped to avoid repeated access attempts',type(e).__name__)
@@ -250,8 +260,11 @@ if __name__=='__main__':
         if sys.argv[1]=="sync-imap":
             from imap_sync import run
             raise SystemExit(run(sys.argv[2:]))
+        if sys.argv[1]=='backup-ads':
+            from ads_archive import run
+            raise SystemExit(run(sys.argv[2:]))
         if sys.argv[1]=='scan-imap':
             from mail_scan import run
             raise SystemExit(run(sys.argv[2:]))
-        raise SystemExit('Unknown command; use import-dsgvo --help or scan-imap --help or import-history --help or preview-mail --help or test-imap --help or sync-imap --help')
+        raise SystemExit('Unknown command; use import-dsgvo --help or scan-imap --help or import-history --help or preview-mail --help or test-imap --help or sync-imap --help or backup-ads --help')
     main()

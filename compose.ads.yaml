@@ -1,0 +1,16 @@
+# Optional independent web service. Start after the first ad backup.
+services:
+  ads-web:
+    image: ghcr.io/nippey/kleinanzeigen-mail-sync:latest
+    env_file: /mnt/user/appdata/kleinanzeigen-mail-sync/ads-web.env
+    volumes:
+      - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads:/ads:ro
+    ports:
+      - "127.0.0.1:8089:8080"
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    user: '99:100'
+    command: [python, /app/ads_web.py]

@@ -19,3 +19,5 @@ import/
 *.eml.txt
 *.eml-*.txt
 upload/
+
+!ads-web.example.env

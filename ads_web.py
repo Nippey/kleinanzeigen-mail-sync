@@ -1,0 +1,183 @@
+"""Private read-only listing archive browser; no access to account credentials."""
+import base64
+from contextlib import closing
+from html import escape
+from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
+import hmac
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+from urllib.parse import urlsplit,parse_qs,urlencode
+
+STYLE="""
+:root{color-scheme:light dark;font:16px system-ui;--accent:#27834e}
+body{max-width:1150px;margin:auto;padding:20px;line-height:1.55}
+header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #8885;margin-bottom:20px}
+h1,h2,h3{line-height:1.25}a{color:inherit;text-decoration:none}a.link{text-decoration:underline}
+small,.muted{opacity:.72}input,select,button{font:inherit;padding:9px;border:1px solid #8888;border-radius:8px;background:Canvas;color:CanvasText}
+button{background:var(--accent);color:white;cursor:pointer}form{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0}
+input{flex:1;min-width:140px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
+.card{border:1px solid #8885;border-radius:12px;overflow:hidden;padding:0;display:block;background:Canvas}
+.card:hover{border-color:var(--accent)}.card img,.placeholder{width:100%;height:174px;object-fit:contain;background:#8881;display:grid;place-items:center}
+.pad{padding:14px}.badge{display:inline-block;font-size:12px;border:1px solid #8887;border-radius:16px;padding:2px 8px;margin-right:5px}
+.present{color:var(--accent)}.price{font-weight:700;font-size:1.2em}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px}
+.gallery img{width:100%;height:170px;object-fit:contain;border:1px solid #8885;border-radius:8px}
+.description{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8884;border-radius:10px;padding:16px}
+dl{display:grid;grid-template-columns:minmax(90px,1fr) 2fr;gap:8px;overflow-wrap:anywhere}dt{opacity:.7}dd{margin:0}
+.actions{display:flex;gap:12px;flex-wrap:wrap}.item{margin-top:12px}.versions{display:flex;gap:8px;flex-wrap:wrap}
+@media(max-width:480px){body{padding:12px}header{align-items:flex-start}h1{font-size:1.45rem}.grid{grid-template-columns:1fr}}
+"""
+
+
+def esc(x):
+    return escape(str(x if x is not None else ''),quote=True)
+
+
+def page(title,body):
+    return ('<!doctype html><html lang="de"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f'<title>{esc(title)} – Anzeigenarchiv</title><style>{STYLE}</style></head>'
+            '<body><header><a href="/"><h1>Anzeigenarchiv</h1></a><small>Nur lesend · Lokal</small></header>'
+            f'<main>{body}</main></body></html>').encode()
+
+
+def price(meta):
+    p=meta.get('price')
+    t=meta.get('price_type','')
+    if t in ('FREE','GIVE_AWAY'): return 'Zu verschenken'
+    if p is None: return 'Preis nicht angegeben'
+    try: number=f'{float(p):,.2f}'.replace(',','_').replace('.',',').replace('_','.')
+    except (ValueError,TypeError): number=str(p)
+    return number+' €'+(' VB' if t in ('PLEASE_CONTACT','NEGOTIABLE','VB') else '')
+
+
+def badge(present,meta):
+    return ('<span class="badge present">Im Konto sichtbar</span>' if present else
+            '<span class="badge">Nicht mehr im Konto sichtbar</span>')+(
+            f'<span class="badge">{esc(meta["status"])}</span>' if meta.get('status') else '')
+
+
+def db_open(root):
+    db=sqlite3.connect((root/'ads.sqlite3').resolve().as_uri()+'?mode=ro',uri=True,timeout=10)
+    db.row_factory=sqlite3.Row
+    return db
+
+
+def listing_page(db,query):
+    q=query.get('q',[''])[0][:200].strip()
+    status=query.get('status',['all'])[0]
+    if status not in ('all','present','absent'): status='all'
+    last=db.execute("SELECT value FROM state WHERE key='last_scan'").fetchone()
+    rows=db.execute("""SELECT a.*,v.metadata,
+          (SELECT hash FROM ad_images i WHERE i.ad_id=a.id AND i.version=a.latest AND i.hash IS NOT NULL ORDER BY position LIMIT 1) AS thumb,
+          (SELECT count(*) FROM ad_versions vv WHERE vv.ad_id=a.id) AS versions
+          FROM ads a JOIN ad_versions v ON v.ad_id=a.id AND v.hash=a.latest
+          ORDER BY a.last_seen DESC,a.id DESC""").fetchall()
+    total=len(rows)
+    present=sum(r['present'] for r in rows)
+    cards=[]
+    for r in rows:
+        meta=json.loads(r['metadata'])
+        if status=='present' and not r['present'] or status=='absent' and r['present']: continue
+        if q.casefold() not in (' '.join(str(meta.get(k) or '') for k in ('title','description','city','zip_code'))+' '+r['id']).casefold(): continue
+        thumb=r['thumb']
+        image=f'<img src="/image/{esc(thumb)}" alt="" loading="lazy">' if thumb and re.fullmatch('[a-f0-9]{64}',thumb) else '<div class="placeholder">Kein Bild gespeichert</div>'
+        cards.append(f'<a class="card" href="/ad/{esc(r["id"])}">{image}<div class="pad">{badge(r["present"],meta)}'
+                     f'<h3>{esc(meta.get("title") or "Ohne Titel")}</h3><div class="price">{esc(price(meta))}</div>'
+                     f'<small>{esc(meta.get("zip_code"))} {esc(meta.get("city"))} · {r["versions"]} Version(en)</small>'
+                     f'<p class="muted"><small>Zuletzt gesehen: {esc(r["last_seen"][:10])}</small></p></div></a>')
+    options=''.join(f'<option value="{v}"'+(' selected' if status==v else '')+f'>{label}</option>' for v,label in [('all','Alle'),('present','Im Konto sichtbar'),('absent','Historisch / nicht sichtbar')])
+    body=f'<p><b>{total}</b> Anzeigen im Archiv · <b>{present}</b> im Konto sichtbar · <b>{total-present}</b> historisch</p>'
+    if not last: body+='<p class="muted">Noch kein vollständiger Scan abgeschlossen.</p>'
+    body+=f'<form method="get" action="/"><input name="q" value="{esc(q)}" placeholder="Titel, Beschreibung, Ort oder ID" aria-label="Suche"><select name="status" aria-label="Status">{options}</select><button>Filtern</button></form>'
+    body+=f'<p class="muted">{len(cards)} Treffer</p><div class="grid">'+(''.join(cards) or '<p>Keine passenden Anzeigen.</p>')+'</div>'
+    return page('Übersicht',body)
+
+
+def details(db,aid,query):
+    ad=db.execute('SELECT * FROM ads WHERE id=?',(aid,)).fetchone()
+    if not ad: return None
+    versions=db.execute('SELECT * FROM ad_versions WHERE ad_id=? ORDER BY last_seen DESC,first_seen DESC',(aid,)).fetchall()
+    key=query.get('version',[ad['latest']])[0]
+    v=next((x for x in versions if x['hash']==key),None)
+    if v is None:return None
+    meta=json.loads(v['metadata'])
+    images=db.execute('SELECT hash,mime FROM ad_images WHERE ad_id=? AND version=? ORDER BY position',(aid,key)).fetchall()
+    gallery=''.join(f'<a href="/image/{esc(x["hash"])}"><img src="/image/{esc(x["hash"])}" alt="Anzeigenbild" loading="lazy"></a>'
+                    if x['hash'] and re.fullmatch('[a-f0-9]{64}',x['hash']) else '<div class="placeholder">Bild ausstehend</div>' for x in images)
+    body=f'<a class="link" href="/">← Übersicht</a><h2>{esc(meta.get("title") or "Ohne Titel")}</h2>{badge(ad["present"],meta)}<p class="price">{esc(price(meta))}</p>'
+    body+=f'<div class="gallery">{gallery}</div><h3>Beschreibung</h3><div class="description">{esc(meta.get("description"))}</div>'
+    fields=[('Anzeigen-ID',aid),('Kategorie-ID',meta.get('category_id')),('Ort',str(meta.get('zip_code') or '')+' '+str(meta.get('city') or '')),('Erstellt',meta.get('posted')),('Ablaufdatum',meta.get('expires')),('Erstmals gesichert',v['first_seen']),('Zuletzt gesehen',ad['last_seen'])]
+    fields.extend((str(k),val) for k,val in (meta.get('attributes') or {}).items())
+    body+='<h3>Details</h3><dl>'+''.join(f'<dt>{esc(k)}</dt><dd>{esc(val or "–")}</dd>' for k,val in fields)+'</dl>'
+    body+='<h3>Versionshistorie</h3><p class="muted">Unterschiedliche gespeicherte API-Datenstände; Änderungen können auch technische Metadaten betreffen.</p><div class="versions">'
+    for x in versions:
+        body+=f'<a class="badge" href="/ad/{esc(aid)}?{esc(urlencode({"version":x["hash"]}))}">{esc(x["first_seen"][:19])} {"(ausgewählt)" if x["hash"]==key else ""}</a>'
+    body+=f'</div><p class="actions"><a class="link" href="/ad/{esc(aid)}/json?{esc(urlencode({"version":key}))}">Rohdaten als JSON herunterladen</a></p>'
+    return page('Anzeige',body)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version='AdsArchive'
+    sys_version=''
+    def log_message(self,*args): pass
+    def reply(self,status,body,mime='text/html; charset=utf-8',extra=None):
+        self.send_response(status)
+        self.send_header('Content-Type',mime)
+        self.send_header('Content-Length',str(len(body)))
+        self.send_header('Cache-Control','no-store')
+        self.send_header('X-Content-Type-Options','nosniff')
+        self.send_header('X-Frame-Options','DENY')
+        self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        for k,v in (extra or {}).items():self.send_header(k,v)
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        actual=self.headers.get('Authorization','')
+        if not hmac.compare_digest(actual.encode(),self.server.authorization):
+            return self.reply(401,b'Authentication required','text/plain; charset=utf-8',{'WWW-Authenticate':'Basic realm="Anzeigenarchiv", charset="UTF-8"'})
+        root=self.server.root
+        try:
+            path=urlsplit(self.path)
+            query=parse_qs(path.query,max_num_fields=20)
+            with closing(db_open(root)) as db:
+                if path.path=='/':
+                    return self.reply(200,listing_page(db,query))
+                match=re.fullmatch(r'/ad/([0-9]+)(/json)?',path.path)
+                if match:
+                    aid=match[1]
+                    if match[2]:
+                        key=query.get('version',[''])[0]
+                        v=db.execute('SELECT payload FROM ad_versions WHERE ad_id=? AND hash=?',(aid,key)).fetchone()
+                        if v:return self.reply(200,v[0].encode(),'application/json',{'Content-Disposition':f'attachment; filename="ad-{aid}.json"'})
+                    else:
+                        body=details(db,aid,query)
+                        if body:return self.reply(200,body)
+                match=re.fullmatch(r'/image/([0-9a-f]{64})',path.path)
+                if match:
+                    key=match[1]
+                    v=db.execute('SELECT mime FROM ad_images WHERE hash=? LIMIT 1',(key,)).fetchone()
+                    f=root/'images'/key
+                    if v and v[0] in ('image/jpeg','image/png','image/gif','image/webp') and f.is_file() and not f.is_symlink():
+                        return self.reply(200,f.read_bytes(),v[0])
+            return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))
+        except (sqlite3.Error,OSError,ValueError,TypeError,KeyError):
+            return self.reply(503,page('Archiv nicht verfügbar','<p>Archiv noch nicht verfügbar. Zunächst Anzeigensicherung ausführen.</p>'))
+
+
+def run():
+    user=os.getenv('ADS_WEB_USER','')
+    password=os.getenv('ADS_WEB_PASSWORD','')
+    if not user or ':' in user or len(password)<12:
+        raise SystemExit('Set ADS_WEB_USER and ADS_WEB_PASSWORD (at least 12 characters)')
+    server=ThreadingHTTPServer(('0.0.0.0',8080),Handler)
+    server.authorization=b'Basic '+base64.b64encode(f'{user}:{password}'.encode())
+    server.root=Path(os.getenv('ADS_WEB_ROOT','/ads'))
+    logging.warning('Read-only ads web service on port 8080; use TLS proxy or private local access')
+    server.serve_forever()
+
+
+if __name__=='__main__':run()

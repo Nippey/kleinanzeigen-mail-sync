@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.9.0.** A self-hosted, append-only archive
+**Current application version: 0.10.0.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -15,6 +15,7 @@ IMAP mailbox (including Outlook conversation view).
   emails, avoid duplicates where identities can be established, and never
   send emails via SMTP or propagate deletions.
 - Optionally perform the API backup and IMAP reconciliation automatically.
+- Optionally archive your own listings, including images and historical versions, and browse them in a private read-only web interface.
 
 > **Account and privacy warning:** This uses the unofficial
 > [kleinanzeigen-api](https://github.com/monkrel/kleinanzeigen-api).
@@ -81,6 +82,8 @@ Set these variables in the private `config.env` mounted by Compose. See
 | `ENABLE_IMAP_SYNC` | `no` | Explicit opt-in to automatic IMAP APPEND |
 | `IMAP_RECEIVED_DELAY_SECONDS` | `86400` | Wait for original incoming notifications (minimum 3600 seconds) |
 | `IMAP_MAX_AUTO_APPEND` | `50` | Maximum eligible API candidates per automatic cycle (1–500) |
+| `ADS_ARCHIVE_ENABLED` | `no` | Optional read-only own-listing backup in backup or sync mode |
+| `ADS_SCAN_SECONDS` | `21600` | Own-listing scan interval (minimum 3600 seconds) |
 
 The IMAP folder must already exist. Never use INBOX itself or the temporary
 test folder as the production target. Use `scan-imap --list-folders` to
@@ -428,6 +431,7 @@ does not require them or the standalone GDPR Markdown file.
 | `archive.sqlite3` | **Keep** | Main archive, API snapshots, history tables, attachment metadata |
 | `attachments/` | **Keep** | API attachment binaries, named by SHA-256 |
 | `auth/` | **Keep private** | Kleinanzeigen login/token storage |
+| `ads/` | **Keep if enabled** | Own-listing archive database, scan lock and image files |
 | `history.sqlite3` | **Keep as original source archive** | Staged EMLs with original headers, MIME attachments and original GDPR Markdown; not required for ongoing sync but needed to re-run historical reconciliation |
 | `archive.sqlite3.before-history-*.bak` | Keep at least until verified; optionally move to secure backup storage | SQLite backup taken before history import |
 | `imap-sync.lock` | **Keep** | Shared lock for manual and automatic IMAP writes; never remove during operation |
@@ -474,3 +478,93 @@ python3 -m unittest -v
 Tests use synthetic data, not a live Kleinanzeigen account or IMAP mailbox.
 GitHub Actions also builds the container and runs an offline smoke test
 before publishing its image.
+
+## Own listing archive and web UI (v0.10.0)
+
+This optional feature is strictly read-only against Kleinanzeigen. It never
+publishes, pauses, activates, extends, or deletes an ad. Existing message
+backup and IMAP sync modes continue as before.
+
+### Enable on Unraid
+
+Add to the existing private config.env (leave MODE, IMAP settings and auth
+unchanged):
+
+```dotenv
+ADS_ARCHIVE_ENABLED=yes
+ADS_SCAN_SECONDS=21600
+```
+
+Pull the updated image and recreate the existing archive worker:
+
+```sh
+docker compose pull
+docker compose up -d --force-recreate
+docker compose logs -f archive
+```
+
+The first listing scan runs after the usual message cycle. Later scans run
+at the configured interval, with pending image downloads retried no sooner
+than one hour. Look for `Ad archive result:` and the counts `present`,
+`archived`, `versions`, `image_refs_saved`, `image_refs_pending`.
+An ad-specific error pauses only ad backup until restart; message backup
+and IMAP sync continue. A manual backup can also be run with the worker
+stopped to avoid concurrent access to the account credentials:
+
+```sh
+docker compose stop archive
+docker compose run --rm --no-deps archive python /app/archive.py backup-ads
+docker compose start archive
+```
+
+The worker creates `/data/ads/ads.sqlite3` and `/data/ads/images/`. A
+complete paginated own-ad inventory is verified before marking unseen
+listings as historical. An absent listing might have expired, been deleted,
+or otherwise become unavailable; the archive does not guess which.
+Metadata and raw API fields are retained in distinct snapshots, including
+status, price, category, location and category attributes where returned.
+Images are downloaded separately from supported HTTPS image hosts without
+account credentials or redirects, validated and stored by SHA-256. Missing
+images are reported; image formats and hosts have not yet been verified
+against all live ads. Already archived data is never removed automatically.
+
+### Start the web interface
+
+Use the separate [compose.ads.yaml](compose.ads.yaml) as an independent
+Compose Manager stack (or run `docker compose -f compose.ads.yaml up -d`
+from a directory containing that file). Wait until the worker has created
+the ads directory before starting the web service. If using a fork, change
+the image owner as appropriate.
+
+Create a separate private file
+`/mnt/user/appdata/kleinanzeigen-mail-sync/ads-web.env` based on
+[`ads-web.example.env`](ads-web.example.env):
+
+```dotenv
+ADS_WEB_USER=your-local-user
+ADS_WEB_PASSWORD=replace-with-a-long-unique-password
+```
+
+Use a unique password of at least 12 characters and restrict file access
+(`chmod 600`). This is not your Kleinanzeigen or mail password. The web
+container receives only these credentials and a **read-only mount of the ad
+archive directory**, not the message database, IMAP credentials or login
+tokens. The UI offers a searchable listing grid, present/historical filters,
+photos, description, details, selectable historical versions and raw JSON
+download. No write operation is exposed.
+
+The Compose file binds port 8089 to localhost by default. For direct use on
+your trusted LAN, change the host side of the port mapping to your Unraid LAN
+IP, e.g. `YOUR_UNRAID_IP:8089:8080`, then open
+`http://YOUR_UNRAID_IP:8089`. For access beyond localhost use a TLS reverse
+proxy (recommended), or an SSH tunnel. Plain HTTP Basic authentication does
+not encrypt credentials or archive contents. Do not expose this port to the
+internet; use HTTPS and suitable access controls. The web service has no
+Kleinanzeigen publishing functionality. Back up the entire `data/ads`
+directory alongside the existing data.
+
+An older listing that disappeared before the first backup cannot be fetched
+by this feature. The initial scan, image downloads and exact live status
+fields need verification on a real account. Re-publication from a saved
+listing is a separate future feature, particularly image upload and shipping /
+payment options.
