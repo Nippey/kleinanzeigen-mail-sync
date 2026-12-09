@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.10.1.** A self-hosted, append-only archive
+**Current application version: 0.11.0.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -83,6 +83,7 @@ Set these variables in the private `config.env` mounted by Compose. See
 | `IMAP_RECEIVED_DELAY_SECONDS` | `86400` | Wait for original incoming notifications (minimum 3600 seconds) |
 | `IMAP_MAX_AUTO_APPEND` | `50` | Maximum eligible API candidates per automatic cycle (1–500) |
 | `ADS_ARCHIVE_ENABLED` | `no` | Optional read-only own-listing backup in backup or sync mode |
+| `ADS_EXTEND_ENABLED` | `no` | Opt-in manual ad renewal (also enable in ads-web and mount the action queue) |
 | `ADS_SCAN_SECONDS` | `21600` | Own-listing scan interval (minimum 3600 seconds) |
 
 The IMAP folder must already exist. Never use INBOX itself or the temporary
@@ -481,9 +482,10 @@ before publishing its image.
 
 ## Own listing archive and web UI (v0.10.0)
 
-This optional feature is strictly read-only against Kleinanzeigen. It never
-publishes, pauses, activates, extends, or deletes an ad. Existing message
-backup and IMAP sync modes continue as before.
+The ad backup remains read-only against Kleinanzeigen. Since v0.11.0,
+manual renewal of an existing listing is separately opt-in. There is no
+automatic renewal, publishing, pausing, activation or deletion. Existing
+message backup and IMAP sync modes continue as before.
 
 ### Enable on Unraid
 
@@ -552,7 +554,9 @@ container receives only these credentials and a **read-only mount of the ad
 archive directory**, not the message database, IMAP credentials or login
 tokens. The UI offers a searchable listing grid, present/historical filters,
 photos, description, details, selectable historical versions and raw JSON
-download. No write operation is exposed.
+download. Descriptions are displayed as safe plain text with HTML line breaks
+and paragraphs preserved; raw data stays unchanged in the archive. No remote
+write operation is exposed by default.
 
 #### External authentication (e.g. authentik, v0.10.1)
 
@@ -587,10 +591,56 @@ proxy (recommended), or an SSH tunnel. Plain HTTP Basic authentication does
 not encrypt credentials or archive contents. Do not expose this port to the
 internet; use HTTPS and suitable access controls. The web service has no
 Kleinanzeigen publishing functionality. Back up the entire `data/ads`
-directory alongside the existing data.
+directory alongside the existing data. If manual renewal is enabled, include
+`data/ads-actions` in backups as well.
 
 An older listing that disappeared before the first backup cannot be fetched
 by this feature. The initial scan, image downloads and exact live status
 fields need verification on a real account. Re-publication from a saved
 listing is a separate future feature, particularly image upload and shipping /
 payment options.
+
+### Manually renew existing listings (v0.11.0)
+
+This is optional and disabled by default. Enable `ADS_EXTEND_ENABLED=yes` in
+the worker's private `config.env` (with `ADS_ARCHIVE_ENABLED=yes` and
+`ENABLE_LIVE_API=yes` already set). Update/recreate the archive worker
+first; it initializes `/data/ads-actions/actions.sqlite3`.
+
+Then add to the existing ads-web service (in either the same Compose file
+or the separate stack):
+
+```yaml
+    environment:
+      ADS_EXTEND_ENABLED: "yes"
+    volumes:
+      - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads:/ads:ro
+      - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads-actions:/actions
+```
+
+Merge these with any existing environment settings (e.g. `ADS_WEB_UNSAFE`).
+Instead of the environment mapping, the flag can be put in `ads-web.env`.
+The web service can write only to the separate action queue; it still has
+no access to the worker's account tokens, messages or IMAP credentials.
+Recreate ads-web after the worker has initialized the directory. A manually
+prepared directory must be owned by the configured container UID/GID (99:100
+in the examples).
+
+On the latest snapshot of a listing still visible in the account, select
+**Verlängern** and confirm the named ad. The worker checks the local version,
+account owner and fresh authenticated ad detail, then invokes the upstream
+`extend_ad` method exactly once. The request is queued until the worker is
+idle (normally within five seconds), expires after 15 minutes, and is never
+retried automatically. Refresh the detail page to see the result. An accepted
+extension triggers a fresh listing backup. A success or ambiguous result
+blocks another request for the same listing for 24 hours. An interrupted or
+ambiguous POST must be checked directly on Kleinanzeigen before retrying.
+The local queue does not change original listing snapshots.
+
+Kleinanzeigen controls eligibility and fees. The exact live extension status
+response has not been verified, so the button does not claim an ad is
+currently eligible or free; verify the terms in the Kleinanzeigen account
+before confirming. The web action does not call a payment or purchase
+endpoint. Live extension has not yet been tested (offline tests use mocks).
+With the unsafe mode, protect every route, especially POST, behind authentik
+or another authenticated reverse proxy; do not allow direct access.

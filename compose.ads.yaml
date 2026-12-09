@@ -5,6 +5,8 @@ services:
     env_file: /mnt/user/appdata/kleinanzeigen-mail-sync/ads-web.env
     volumes:
       - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads:/ads:ro
+      # Optional: enable only for manual renewal (see README).
+      # - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads-actions:/actions
     ports:
       - "127.0.0.1:8089:8080"
     restart: unless-stopped

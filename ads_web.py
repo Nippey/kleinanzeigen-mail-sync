@@ -1,15 +1,21 @@
-"""Private read-only listing archive browser; no access to account credentials."""
+"""Private listing archive browser; no access to account credentials."""
 import base64
 from contextlib import closing
-from html import escape
+from html import escape,unescape
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
 import hmac
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
 import sqlite3
+import secrets
+import time
+
+import ads_actions
 from urllib.parse import urlsplit,parse_qs,urlencode
 
 STYLE="""
@@ -36,11 +42,50 @@ def esc(x):
     return escape(str(x if x is not None else ''),quote=True)
 
 
+class DescriptionText(HTMLParser):
+    """Render only text, preserving common HTML paragraphs and list breaks."""
+    blocks={'p','div','section','article','h1','h2','h3','h4','h5','h6','blockquote','ul','ol','table','tr','hr'}
+    hidden={'script','style','template','iframe','object','svg'}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts=[]
+        self.skip=[]
+    def newline(self):
+        if self.parts and not self.parts[-1].endswith('\n'):self.parts.append('\n')
+    def handle_starttag(self,tag,attrs):
+        if tag in self.hidden:self.skip.append(tag)
+        if self.skip:return
+        if tag=='br':self.parts.append('\n')
+        elif tag in self.blocks:self.newline()
+        elif tag=='li':self.newline();self.parts.append('• ')
+    def handle_endtag(self,tag):
+        if self.skip:
+            if tag==self.skip[-1]:self.skip.pop()
+            return
+        if tag in self.blocks or tag=='li':self.newline()
+    def handle_data(self,data):
+        if not self.skip:self.parts.append(data)
+
+
+def description_text(value):
+    text=str(value or '')
+    # Plain descriptions may include literal angle brackets: only parse when
+    # actual markup is indicated. Never insert remote HTML into the DOM.
+    tags=r'</?(?:br|p|div|span|b|strong|i|em|u|ul|ol|li|a|html|body|h[1-6]|script|style|template|iframe|object|svg|table|blockquote|font|hr|img)(?=[\s/>])'
+    if not re.search(tags,text,re.I):
+        text=unescape(text)
+        if not re.search(tags,text,re.I):return text
+    parser=DescriptionText()
+    parser.feed(text)
+    parser.close()
+    return ''.join(parser.parts).strip()
+
+
 def page(title,body):
     return ('<!doctype html><html lang="de"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{esc(title)} – Anzeigenarchiv</title><style>{STYLE}</style></head>'
-            '<body><header><a href="/"><h1>Anzeigenarchiv</h1></a><small>Nur lesend · Lokal</small></header>'
+            '<body><header><a href="/"><h1>Anzeigenarchiv</h1></a><small>Lokal · Anzeigenarchiv</small></header>'
             f'<main>{body}</main></body></html>').encode()
 
 
@@ -97,7 +142,7 @@ def listing_page(db,query):
     return page('Übersicht',body)
 
 
-def details(db,aid,query):
+def details(db,aid,query,actions_root=None):
     ad=db.execute('SELECT * FROM ads WHERE id=?',(aid,)).fetchone()
     if not ad: return None
     versions=db.execute('SELECT * FROM ad_versions WHERE ad_id=? ORDER BY last_seen DESC,first_seen DESC',(aid,)).fetchall()
@@ -109,7 +154,7 @@ def details(db,aid,query):
     gallery=''.join(f'<a href="/image/{esc(x["hash"])}"><img src="/image/{esc(x["hash"])}" alt="Anzeigenbild" loading="lazy"></a>'
                     if x['hash'] and re.fullmatch('[a-f0-9]{64}',x['hash']) else '<div class="placeholder">Bild ausstehend</div>' for x in images)
     body=f'<a class="link" href="/">← Übersicht</a><h2>{esc(meta.get("title") or "Ohne Titel")}</h2>{badge(ad["present"],meta)}<p class="price">{esc(price(meta))}</p>'
-    body+=f'<div class="gallery">{gallery}</div><h3>Beschreibung</h3><div class="description">{esc(meta.get("description"))}</div>'
+    body+=f'<div class="gallery">{gallery}</div><h3>Beschreibung</h3><div class="description">{esc(description_text(meta.get("description")))}</div>'
     fields=[('Anzeigen-ID',aid),('Kategorie-ID',meta.get('category_id')),('Ort',str(meta.get('zip_code') or '')+' '+str(meta.get('city') or '')),('Erstellt',meta.get('posted')),('Ablaufdatum',meta.get('expires')),('Erstmals gesichert',v['first_seen']),('Zuletzt gesehen',ad['last_seen'])]
     fields.extend((str(k),val) for k,val in (meta.get('attributes') or {}).items())
     body+='<h3>Details</h3><dl>'+''.join(f'<dt>{esc(k)}</dt><dd>{esc(val or "–")}</dd>' for k,val in fields)+'</dl>'
@@ -117,7 +162,66 @@ def details(db,aid,query):
     for x in versions:
         body+=f'<a class="badge" href="/ad/{esc(aid)}?{esc(urlencode({"version":x["hash"]}))}">{esc(x["first_seen"][:19])} {"(ausgewählt)" if x["hash"]==key else ""}</a>'
     body+=f'</div><p class="actions"><a class="link" href="/ad/{esc(aid)}/json?{esc(urlencode({"version":key}))}">Rohdaten als JSON herunterladen</a></p>'
+    if actions_root and ad['present'] and key==ad['latest']:
+        body+=renewal_controls(actions_root,aid)
     return page('Anzeige',body)
+
+
+STATUS_LABELS={
+    'queued':'Verlängerung vorgemerkt – bitte aktualisieren.',
+    'running':'Verlängerung wird bearbeitet.',
+    'success':'Kleinanzeigen hat die Verlängerung angenommen.',
+    'failed':'Vorprüfung fehlgeschlagen; keine Verlängerung gesendet.',
+    'uncertain':'Ergebnis unklar. Bitte direkt bei Kleinanzeigen prüfen; keine automatische Wiederholung.',
+    'expired':'Auftrag abgelaufen, ohne ausgeführt zu werden.'
+}
+
+
+def renewal_controls(root,aid):
+    body='<h3>Anzeige verlängern</h3>'
+    try:
+        with closing(ads_actions.connect(root)) as db:
+            row=ads_actions.last(db,aid)
+            if row:
+                status=row['status']
+                if status=='queued' and row['expires']<time.time():status='expired'
+                body+=f'<p class="muted">{esc(STATUS_LABELS.get(status,status))}</p>'
+                if status!='expired' and ads_actions.blocked(row,time.time()):
+                    return body+f'<a class="link" href="/ad/{esc(aid)}">Status aktualisieren</a>'
+        return body+f'<a class="badge" href="/ad/{esc(aid)}/extend">Verlängern</a>'
+    except (sqlite3.Error,OSError,ValueError):
+        return body+'<p class="muted">Verlängerungsdienst nicht verfügbar.</p>'
+
+
+def confirmation_token(secret,aid,version):
+    data=f'{int(time.time())+ads_actions.TTL-1}.{secrets.token_hex(16)}'
+    sig=hmac.new(secret,f'{aid}:{version}:{data}'.encode(),hashlib.sha256).hexdigest()
+    return data+'.'+sig
+
+
+def verify_token(secret,aid,version,token):
+    try:
+        expiry,nonce,sig=token.split('.')
+        expiry_int=int(expiry)
+        if not re.fullmatch('[a-f0-9]{32}',nonce) or not time.time()<expiry_int<=time.time()+ads_actions.TTL:return None
+        expected=hmac.new(secret,f'{aid}:{version}:{expiry}.{nonce}'.encode(),hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig,expected):return None
+        return hashlib.sha256(token.encode()).hexdigest(),expiry_int
+    except (ValueError,TypeError):
+        return None
+
+
+def confirmation_page(db,aid,secret):
+    row=db.execute('SELECT a.latest,v.metadata FROM ads a JOIN ad_versions v ON v.ad_id=a.id AND v.hash=a.latest WHERE a.id=? AND a.present=1',(aid,)).fetchone()
+    if not row:return None
+    key=row['latest']
+    meta=json.loads(row['metadata'])
+    token=confirmation_token(secret,aid,key)
+    body=f'<a class="link" href="/ad/{esc(aid)}">← Zurück</a><h2>Anzeige verlängern</h2><p><b>{esc(meta.get("title"))}</b> · ID {esc(aid)}</p>'
+    body+=f'<p>Gespeichertes Ablaufdatum: {esc(meta.get("expires") or "unbekannt")}</p>'
+    body+='<p>Die Verlängerung wird bei Kleinanzeigen angefragt. Ob die Anzeige bereits verlängerbar ist und ob Gebühren anfallen, entscheidet Kleinanzeigen. Bitte prüfe die Konditionen vor der Bestätigung in deinem Konto.</p>'
+    body+=f'<form method="post" action="/ad/{esc(aid)}/extend"><input type="hidden" name="version" value="{esc(key)}"><input type="hidden" name="token" value="{esc(token)}"><label><input type="checkbox" name="confirm" value="yes" required> Ich habe die Konditionen geprüft und möchte diese Anzeige verlängern.</label><button type="submit">Verlängerung bestätigen</button></form>'
+    return page('Verlängerung bestätigen',body)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -129,16 +233,21 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Content-Type',mime)
         self.send_header('Content-Length',str(len(body)))
         self.send_header('Cache-Control','no-store')
+        self.send_header('Referrer-Policy','no-referrer')
         self.send_header('X-Content-Type-Options','nosniff')
         self.send_header('X-Frame-Options','DENY')
         self.send_header('Content-Security-Policy',"default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         for k,v in (extra or {}).items():self.send_header(k,v)
         self.end_headers()
         self.wfile.write(body)
-    def do_GET(self):
+    def authenticated(self):
         actual=self.headers.get('Authorization','')
         if self.server.authorization is not None and not hmac.compare_digest(actual.encode(),self.server.authorization):
-            return self.reply(401,b'Authentication required','text/plain; charset=utf-8',{'WWW-Authenticate':'Basic realm="Anzeigenarchiv", charset="UTF-8"'})
+            self.reply(401,b'Authentication required','text/plain; charset=utf-8',{'WWW-Authenticate':'Basic realm="Anzeigenarchiv", charset="UTF-8"'})
+            return False
+        return True
+    def do_GET(self):
+        if not self.authenticated():return
         root=self.server.root
         try:
             path=urlsplit(self.path)
@@ -146,6 +255,11 @@ class Handler(BaseHTTPRequestHandler):
             with closing(db_open(root)) as db:
                 if path.path=='/':
                     return self.reply(200,listing_page(db,query))
+                action=re.fullmatch(r'/ad/([0-9]+)/extend',path.path)
+                actions_root=getattr(self.server,'actions_root',None)
+                if action and actions_root:
+                    body=confirmation_page(db,action[1],self.server.csrf_secret)
+                    if body:return self.reply(200,body)
                 match=re.fullmatch(r'/ad/([0-9]+)(/json)?',path.path)
                 if match:
                     aid=match[1]
@@ -154,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                         v=db.execute('SELECT payload FROM ad_versions WHERE ad_id=? AND hash=?',(aid,key)).fetchone()
                         if v:return self.reply(200,v[0].encode(),'application/json',{'Content-Disposition':f'attachment; filename="ad-{aid}.json"'})
                     else:
-                        body=details(db,aid,query)
+                        body=details(db,aid,query,actions_root)
                         if body:return self.reply(200,body)
                 match=re.fullmatch(r'/image/([0-9a-f]{64})',path.path)
                 if match:
@@ -166,6 +280,35 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))
         except (sqlite3.Error,OSError,ValueError,TypeError,KeyError):
             return self.reply(503,page('Archiv nicht verfügbar','<p>Archiv noch nicht verfügbar. Zunächst Anzeigensicherung ausführen.</p>'))
+
+
+    def do_POST(self):
+        if not self.authenticated():return
+        root=getattr(self.server,'actions_root',None)
+        match=re.fullmatch(r'/ad/([0-9]+)/extend',self.path)
+        if not root or not match:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))
+        aid=match[1]
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=4096 or self.headers.get_content_type()!='application/x-www-form-urlencoded':
+                raise ValueError('Bad form')
+            self.connection.settimeout(10)
+            fields=parse_qs(self.rfile.read(length).decode(),strict_parsing=True,max_num_fields=3)
+            if set(fields)!= {'version','token','confirm'} or any(len(v)!=1 for v in fields.values()) or fields['confirm']!=['yes']:
+                raise ValueError('Bad form')
+            key=fields['version'][0]
+            verified=verify_token(self.server.csrf_secret,aid,key,fields['token'][0])
+            if not verified:raise ValueError('Bad token')
+            with closing(db_open(self.server.root)) as archive:
+                if not archive.execute('SELECT 1 FROM ads WHERE id=? AND present=1 AND latest=?',(aid,key)).fetchone():
+                    raise ValueError('Listing not current')
+            with closing(ads_actions.connect(root)) as db:
+                ads_actions.enqueue(db,verified[0],aid,key,verified[1])
+            return self.reply(303,b'',extra={'Location':f'/ad/{aid}'})
+        except (ValueError,TypeError):
+            return self.reply(400,page('Ungültige Anfrage','<p>Bestätigung ungültig oder abgelaufen. Bitte erneut öffnen.</p>'))
+        except (sqlite3.Error,OSError):
+            return self.reply(503,page('Nicht verfügbar','<p>Verlängerungsdienst nicht verfügbar.</p>'))
 
 
 def authorization_from_env():
@@ -189,7 +332,9 @@ def run():
     server=ThreadingHTTPServer(('0.0.0.0',8080),Handler)
     server.authorization=authorization
     server.root=Path(os.getenv('ADS_WEB_ROOT','/ads'))
-    logging.warning('Read-only ads web service on port 8080; use TLS proxy or private local access')
+    server.actions_root=Path(os.getenv('ADS_ACTIONS_ROOT','/actions')) if os.getenv('ADS_EXTEND_ENABLED')=='yes' else None
+    server.csrf_secret=secrets.token_bytes(32)
+    logging.warning('Ads web service on port 8080; use TLS proxy or private local access')
     server.serve_forever()
 
 

@@ -34,7 +34,7 @@ class AdArchiveTest(unittest.TestCase):
             self.assertEqual(db.execute('SELECT present FROM ads').fetchone()[0],0)
             self.assertEqual(db.execute('SELECT count(*) FROM ad_versions').fetchone()[0],2)
             self.assertIn(b'Updated',ads_web.listing_page(db,{'status':['absent']}))
-            self.assertIn(b'&lt;script&gt;',ads_web.details(db,'42',{}))
+            self.assertNotIn(b'&lt;script&gt;',ads_web.details(db,'42',{}))
             with self.assertRaises(Exception):
                 db.execute('DELETE FROM ads')
     def test_failed_inventory_does_not_mark_absence(self):

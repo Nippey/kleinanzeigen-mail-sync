@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-VERSION = "0.10.1"
+VERSION = "0.11.0"
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def dump(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
@@ -215,6 +215,16 @@ def main():
     if mode=='sync' and os.getenv('ENABLE_IMAP_SYNC')!='yes': raise SystemExit('Automatic IMAP writes disabled; review README')
     sync_enabled=mode=='sync'
     ads_enabled=mode in ('backup','sync') and os.getenv('ADS_ARCHIVE_ENABLED')=='yes'
+    actions_enabled=ads_enabled and os.getenv('ADS_EXTEND_ENABLED')=='yes'
+    if actions_enabled:
+        import ads_actions
+        from contextlib import closing
+        try:
+            with closing(ads_actions.connect(ads_actions.ROOT,create=True)):pass
+        except Exception as e:
+            logging.error('Ad renewal queue unavailable (%s)',type(e).__name__)
+            actions_enabled=False
+    logging.info('Manual ad renewal: %s','enabled' if actions_enabled else 'disabled')
     logging.info('Ad archive: %s','enabled' if ads_enabled else 'disabled')
     logging.info('Automatic IMAP sync: %s','enabled' if sync_enabled else 'disabled')
     logging.info('Mode: %s', mode)
@@ -241,7 +251,18 @@ def main():
                 logging.error('Location: %s:%d (%s)',Path(frame.filename).name,frame.lineno,frame.name)
             # Keep container alive without retrying until manually restarted.
             while True: time.sleep(3600)
-        time.sleep(interval)
+        if actions_enabled and ads_enabled:
+            deadline=time.monotonic()+interval
+            while time.monotonic()<deadline:
+                try:
+                    ads_actions.process_one()
+                except Exception as e:
+                    logging.error('Ad renewal queue paused (%s); restart to resume',type(e).__name__)
+                    actions_enabled=False
+                    break
+                time.sleep(min(5,max(0,deadline-time.monotonic())))
+            if not actions_enabled:time.sleep(max(0,deadline-time.monotonic()))
+        else:time.sleep(interval)
 if __name__=='__main__':
     import sys
     if len(sys.argv)>1:
