@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.10.0.** A self-hosted, append-only archive
+**Current application version: 0.10.1.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -543,6 +543,7 @@ Create a separate private file
 ```dotenv
 ADS_WEB_USER=your-local-user
 ADS_WEB_PASSWORD=replace-with-a-long-unique-password
+ADS_WEB_UNSAFE=no
 ```
 
 Use a unique password of at least 12 characters and restrict file access
@@ -552,6 +553,31 @@ archive directory**, not the message database, IMAP credentials or login
 tokens. The UI offers a searchable listing grid, present/historical filters,
 photos, description, details, selectable historical versions and raw JSON
 download. No write operation is exposed.
+
+#### External authentication (e.g. authentik, v0.10.1)
+
+If the reverse proxy already authenticates every request, you may explicitly
+opt out of the web service's own password requirements:
+
+```dotenv
+ADS_WEB_UNSAFE=yes
+ADS_WEB_USER=
+ADS_WEB_PASSWORD=
+```
+
+With both credentials empty or omitted, the web service does not require Basic
+authentication. If both are nonempty, Basic authentication remains enabled but
+short passwords are allowed. Setting only one credential is a configuration
+error. Usernames must not contain a colon. The default (`ADS_WEB_UNSAFE=no` or
+unset) still requires a username and password of at least 12 characters.
+
+In unsafe mode, ensure that every route (including images and JSON downloads)
+is protected by your reverse proxy. Do not publish a directly accessible host
+port; if the proxy is a container, prefer a shared private Docker network and
+remove the web service's `ports` mapping. A proxy on the Docker host can use
+the default loopback-only mapping. The application logs a warning on startup.
+Recreate the web container after changing its environment. This option affects
+only the web interface, not the archive worker or Kleinanzeigen/IMAP login.
 
 The Compose file binds port 8089 to localhost by default. For direct use on
 your trusted LAN, change the host side of the port mapping to your Unraid LAN

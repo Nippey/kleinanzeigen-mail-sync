@@ -137,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         actual=self.headers.get('Authorization','')
-        if not hmac.compare_digest(actual.encode(),self.server.authorization):
+        if self.server.authorization is not None and not hmac.compare_digest(actual.encode(),self.server.authorization):
             return self.reply(401,b'Authentication required','text/plain; charset=utf-8',{'WWW-Authenticate':'Basic realm="Anzeigenarchiv", charset="UTF-8"'})
         root=self.server.root
         try:
@@ -168,13 +168,26 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503,page('Archiv nicht verfügbar','<p>Archiv noch nicht verfügbar. Zunächst Anzeigensicherung ausführen.</p>'))
 
 
-def run():
+def authorization_from_env():
+    unsafe=os.getenv('ADS_WEB_UNSAFE','').strip().lower() in ('yes','true','1','on')
     user=os.getenv('ADS_WEB_USER','')
     password=os.getenv('ADS_WEB_PASSWORD','')
-    if not user or ':' in user or len(password)<12:
+    if unsafe:
+        if not user and not password:
+            logging.warning('ADS_WEB_UNSAFE enabled: web authentication disabled; restrict access to an authenticated reverse proxy')
+            return None
+        if not user or not password or ':' in user:
+            raise SystemExit('ADS_WEB_UNSAFE requires both ADS_WEB_USER and ADS_WEB_PASSWORD, or neither; username must not contain a colon')
+        logging.warning('ADS_WEB_UNSAFE enabled: Basic authentication without minimum password length')
+    elif not user or ':' in user or len(password)<12:
         raise SystemExit('Set ADS_WEB_USER and ADS_WEB_PASSWORD (at least 12 characters)')
+    return b'Basic '+base64.b64encode(f'{user}:{password}'.encode())
+
+
+def run():
+    authorization=authorization_from_env()
     server=ThreadingHTTPServer(('0.0.0.0',8080),Handler)
-    server.authorization=b'Basic '+base64.b64encode(f'{user}:{password}'.encode())
+    server.authorization=authorization
     server.root=Path(os.getenv('ADS_WEB_ROOT','/ads'))
     logging.warning('Read-only ads web service on port 8080; use TLS proxy or private local access')
     server.serve_forever()
