@@ -16,6 +16,7 @@ import secrets
 import time
 
 import ads_actions
+import ads_public
 from urllib.parse import urlsplit,parse_qs,urlencode
 
 STYLE="""
@@ -33,7 +34,7 @@ input{flex:1;min-width:140px}.grid{display:grid;grid-template-columns:repeat(aut
 .gallery img{width:100%;height:170px;object-fit:contain;border:1px solid #8885;border-radius:8px}
 .description{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8884;border-radius:10px;padding:16px}
 dl{display:grid;grid-template-columns:minmax(90px,1fr) 2fr;gap:8px;overflow-wrap:anywhere}dt{opacity:.7}dd{margin:0}
-.actions{display:flex;gap:12px;flex-wrap:wrap}.item{margin-top:12px}.versions{display:flex;gap:8px;flex-wrap:wrap}
+.tabs{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}.tabs a{padding:10px 14px;border:1px solid #8886;border-radius:8px}.tabs a[aria-current="page"]{background:var(--accent);color:white}.sources{border:1px solid #8885;border-radius:10px;padding:14px;margin-bottom:20px}.actions{display:flex;gap:12px;flex-wrap:wrap}.item{margin-top:12px}.versions{display:flex;gap:8px;flex-wrap:wrap}
 @media(max-width:480px){body{padding:12px}header{align-items:flex-start}h1{font-size:1.45rem}.grid{grid-template-columns:1fr}}
 """
 
@@ -81,11 +82,14 @@ def description_text(value):
     return ''.join(parser.parts).strip()
 
 
-def page(title,body):
+def page(title,body,public=False):
     return ('<!doctype html><html lang="de"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<title>{esc(title)} – Anzeigenarchiv</title><style>{STYLE}</style></head>'
             '<body><header><a href="/"><h1>Anzeigenarchiv</h1></a><small>Lokal · Anzeigenarchiv</small></header>'
+            '<nav class="tabs" aria-label="Anzeigenbereiche">'
+            f'<a href="/"{" aria-current=page" if not public else ""}>Eigene Anzeigen</a>'
+            f'<a href="/public"{" aria-current=page" if public else ""}>Fremde Anzeigen</a></nav>'
             f'<main>{body}</main></body></html>').encode()
 
 
@@ -99,9 +103,9 @@ def price(meta):
     return number+' €'+(' VB' if t in ('PLEASE_CONTACT','NEGOTIABLE','VB') else '')
 
 
-def badge(present,meta):
-    return ('<span class="badge present">Im Konto sichtbar</span>' if present else
-            '<span class="badge">Nicht mehr im Konto sichtbar</span>')+(
+def badge(present,meta,public=False):
+    label=('Öffentlich abrufbar' if present else 'Nicht öffentlich abrufbar') if public else ('Im Konto sichtbar' if present else 'Nicht mehr im Konto sichtbar')
+    return (f'<span class="badge{" present" if present else ""}">{label}</span>')+(
             f'<span class="badge">{esc(meta["status"])}</span>' if meta.get('status') else '')
 
 
@@ -111,38 +115,52 @@ def db_open(root):
     return db
 
 
-def listing_page(db,query):
+def listing_page(db,query,public=False,sources=(),controls=""):
+    prefix="/public" if public else ""
+    seller=query.get("seller",["all"])[0]
+    labels={r["source"]:r["label"] or "Verkäufer "+r["source"] for r in sources if r["kind"]=="seller"}
     q=query.get('q',[''])[0][:200].strip()
     status=query.get('status',['all'])[0]
     if status not in ('all','present','absent'): status='all'
-    last=db.execute("SELECT value FROM state WHERE key='last_scan'").fetchone()
+    last=db.execute("SELECT value FROM state WHERE key='last_scan'").fetchone() if db else None
     rows=db.execute("""SELECT a.*,v.metadata,
           (SELECT hash FROM ad_images i WHERE i.ad_id=a.id AND i.version=a.latest AND i.hash IS NOT NULL ORDER BY position LIMIT 1) AS thumb,
           (SELECT count(*) FROM ad_versions vv WHERE vv.ad_id=a.id) AS versions
           FROM ads a JOIN ad_versions v ON v.ad_id=a.id AND v.hash=a.latest
-          ORDER BY a.last_seen DESC,a.id DESC""").fetchall()
+          ORDER BY a.last_seen DESC,a.id DESC""").fetchall() if db else []
     total=len(rows)
     present=sum(r['present'] for r in rows)
     cards=[]
+    sellers=set()
     for r in rows:
         meta=json.loads(r['metadata'])
+        uid=str(meta.get('seller_id') or '')
+        if public:
+            sellers.add(uid)
+            if seller!='all' and seller!=uid:continue
         if status=='present' and not r['present'] or status=='absent' and r['present']: continue
         if q.casefold() not in (' '.join(str(meta.get(k) or '') for k in ('title','description','city','zip_code'))+' '+r['id']).casefold(): continue
         thumb=r['thumb']
-        image=f'<img src="/image/{esc(thumb)}" alt="" loading="lazy">' if thumb and re.fullmatch('[a-f0-9]{64}',thumb) else '<div class="placeholder">Kein Bild gespeichert</div>'
-        cards.append(f'<a class="card" href="/ad/{esc(r["id"])}">{image}<div class="pad">{badge(r["present"],meta)}'
+        image=f'<img src="{prefix}/image/{esc(thumb)}" alt="" loading="lazy">' if thumb and re.fullmatch('[a-f0-9]{64}',thumb) else '<div class="placeholder">Kein Bild gespeichert</div>'
+        cards.append(f'<a class="card" href="{prefix}/ad/{esc(r["id"])}">{image}<div class="pad">{badge(r["present"],meta,public)}'
                      f'<h3>{esc(meta.get("title") or "Ohne Titel")}</h3><div class="price">{esc(price(meta))}</div>'
-                     f'<small>{esc(meta.get("zip_code"))} {esc(meta.get("city"))} · {r["versions"]} Version(en)</small>'
+                     f'<small>{esc(labels.get(uid,"Verkäufer "+uid))+" · " if public else ""}{esc(meta.get("zip_code"))} {esc(meta.get("city"))} · {r["versions"]} Version(en)</small>'
                      f'<p class="muted"><small>Zuletzt gesehen: {esc(r["last_seen"][:10])}</small></p></div></a>')
-    options=''.join(f'<option value="{v}"'+(' selected' if status==v else '')+f'>{label}</option>' for v,label in [('all','Alle'),('present','Im Konto sichtbar'),('absent','Historisch / nicht sichtbar')])
-    body=f'<p><b>{total}</b> Anzeigen im Archiv · <b>{present}</b> im Konto sichtbar · <b>{total-present}</b> historisch</p>'
+    options=''.join(f'<option value="{v}"'+(' selected' if status==v else '')+f'>{label}</option>' for v,label in [('all','Alle'),('present','Öffentlich abrufbar' if public else 'Im Konto sichtbar'),('absent','Historisch / nicht sichtbar')])
+    body=f'<h2>{"Fremde Anzeigen" if public else "Eigene Anzeigen"}</h2><p><b>{total}</b> Anzeigen im Archiv · <b>{present}</b> {"öffentlich abrufbar" if public else "im Konto sichtbar"} · <b>{total-present}</b> historisch</p>'
+    body+=controls
+    seller_filter=''
+    if public:
+        seller_filter='<select name="seller" aria-label="Verkäufer"><option value="all">Alle Verkäufer</option>'+''.join(
+            f'<option value="{esc(uid)}"'+(' selected' if seller==uid else '')+f'>{esc(labels.get(uid,"Verkäufer "+uid))}</option>' for uid in sorted(sellers))+'</select>'
     if not last: body+='<p class="muted">Noch kein vollständiger Scan abgeschlossen.</p>'
-    body+=f'<form method="get" action="/"><input name="q" value="{esc(q)}" placeholder="Titel, Beschreibung, Ort oder ID" aria-label="Suche"><select name="status" aria-label="Status">{options}</select><button>Filtern</button></form>'
+    body+=f'<form method="get" action="{prefix or "/"}"><input name="q" value="{esc(q)}" placeholder="Titel, Beschreibung, Ort oder ID" aria-label="Suche"><select name="status" aria-label="Status">{options}</select>{seller_filter}<button>Filtern</button></form>'
     body+=f'<p class="muted">{len(cards)} Treffer</p><div class="grid">'+(''.join(cards) or '<p>Keine passenden Anzeigen.</p>')+'</div>'
-    return page('Übersicht',body)
+    return page('Übersicht',body,public)
 
 
-def details(db,aid,query,actions_root=None):
+def details(db,aid,query,actions_root=None,public=False,sources=()):
+    prefix="/public" if public else ""
     ad=db.execute('SELECT * FROM ads WHERE id=?',(aid,)).fetchone()
     if not ad: return None
     versions=db.execute('SELECT * FROM ad_versions WHERE ad_id=? ORDER BY last_seen DESC,first_seen DESC',(aid,)).fetchall()
@@ -151,20 +169,24 @@ def details(db,aid,query,actions_root=None):
     if v is None:return None
     meta=json.loads(v['metadata'])
     images=db.execute('SELECT hash,mime FROM ad_images WHERE ad_id=? AND version=? ORDER BY position',(aid,key)).fetchall()
-    gallery=''.join(f'<a href="/image/{esc(x["hash"])}"><img src="/image/{esc(x["hash"])}" alt="Anzeigenbild" loading="lazy"></a>'
+    gallery=''.join(f'<a href="{prefix}/image/{esc(x["hash"])}"><img src="{prefix}/image/{esc(x["hash"])}" alt="Anzeigenbild" loading="lazy"></a>'
                     if x['hash'] and re.fullmatch('[a-f0-9]{64}',x['hash']) else '<div class="placeholder">Bild ausstehend</div>' for x in images)
-    body=f'<a class="link" href="/">← Übersicht</a><h2>{esc(meta.get("title") or "Ohne Titel")}</h2>{badge(ad["present"],meta)}<p class="price">{esc(price(meta))}</p>'
+    body=f'<a class="link" href="{prefix or "/"}">← Übersicht</a><h2>{esc(meta.get("title") or "Ohne Titel")}</h2>{badge(ad["present"],meta,public)}<p class="price">{esc(price(meta))}</p>'
     body+=f'<div class="gallery">{gallery}</div><h3>Beschreibung</h3><div class="description">{esc(description_text(meta.get("description")))}</div>'
     fields=[('Anzeigen-ID',aid),('Kategorie-ID',meta.get('category_id')),('Ort',str(meta.get('zip_code') or '')+' '+str(meta.get('city') or '')),('Erstellt',meta.get('posted')),('Ablaufdatum',meta.get('expires')),('Erstmals gesichert',v['first_seen']),('Zuletzt gesehen',ad['last_seen'])]
+    if public:
+        uid=str(meta.get('seller_id') or '')
+        label=next((r['label'] for r in sources if r['kind']=='seller' and r['source']==uid and r['label']),uid)
+        fields.insert(0,('Verkäufer',label))
     fields.extend((str(k),val) for k,val in (meta.get('attributes') or {}).items())
     body+='<h3>Details</h3><dl>'+''.join(f'<dt>{esc(k)}</dt><dd>{esc(val or "–")}</dd>' for k,val in fields)+'</dl>'
     body+='<h3>Versionshistorie</h3><p class="muted">Unterschiedliche gespeicherte API-Datenstände; Änderungen können auch technische Metadaten betreffen.</p><div class="versions">'
     for x in versions:
-        body+=f'<a class="badge" href="/ad/{esc(aid)}?{esc(urlencode({"version":x["hash"]}))}">{esc(x["first_seen"][:19])} {"(ausgewählt)" if x["hash"]==key else ""}</a>'
-    body+=f'</div><p class="actions"><a class="link" href="/ad/{esc(aid)}/json?{esc(urlencode({"version":key}))}">Rohdaten als JSON herunterladen</a></p>'
-    if actions_root and ad['present'] and key==ad['latest']:
+        body+=f'<a class="badge" href="{prefix}/ad/{esc(aid)}?{esc(urlencode({"version":x["hash"]}))}">{esc(x["first_seen"][:19])} {"(ausgewählt)" if x["hash"]==key else ""}</a>'
+    body+=f'</div><p class="actions"><a class="link" href="{prefix}/ad/{esc(aid)}/json?{esc(urlencode({"version":key}))}">Rohdaten als JSON herunterladen</a></p>'
+    if not public and actions_root and ad['present'] and key==ad['latest']:
         body+=renewal_controls(actions_root,aid)
-    return page('Anzeige',body)
+    return page('Anzeige',body,public)
 
 
 STATUS_LABELS={
@@ -224,6 +246,33 @@ def confirmation_page(db,aid,secret):
     return page('Verlängerung bestätigen',body)
 
 
+PUBLIC_STATUS={'pending':'Vorgemerkt','running':'Wird archiviert','ok':'Letzter Abruf erfolgreich',
+               'partial':'Teilabruf über bekannte Anzeige – Vollständigkeit nicht bestätigt',
+               'error':'Abruf fehlgeschlagen – vorhandenes Archiv bleibt erhalten'}
+
+
+def public_sources(root,secret,enabled):
+    if not root:return [],'<p class="muted">Öffentliche Importe sind nicht aktiviert.</p>'
+    try:
+        with closing(ads_actions.connect(root)) as db:
+            rows=db.execute('SELECT * FROM public_sources ORDER BY kind,label,source').fetchall()
+    except (sqlite3.Error,OSError,ValueError):
+        return [],'<p class="muted">Importdienst noch nicht verfügbar.</p>'
+    body='<section class="sources"><h3>Beobachtete Quellen</h3>'
+    if enabled:
+        token=confirmation_token(secret,'public','sources')
+        body+='<p>Eine öffentliche Anzeige oder Verkäufer-Bestandsliste per Link hinzufügen. Optional einen Namen vergeben. Die Quelle wird regelmäßig aktualisiert.</p>'
+        body+=f'<form method="post" action="/public/sources"><input type="hidden" name="token" value="{esc(token)}"><input name="url" type="url" required maxlength="2000" placeholder="Kleinanzeigen-Link" aria-label="Kleinanzeigen-Link"><input name="label" maxlength="80" placeholder="Name (optional)" aria-label="Name"><button>Hinzufügen</button></form>'
+    for row in rows:
+        kind='Verkäufer' if row['kind']=='seller' else 'Einzelanzeige'
+        label=row['label'] or row['source']
+        state=PUBLIC_STATUS.get(row['status'],row['status'])
+        body+=f'<p><b>{esc(label)}</b> <small>{kind} · {esc(row["source"])} · {esc(state)}</small></p>'
+    if not rows:body+='<p class="muted">Noch keine Quellen hinterlegt.</p>'
+    if enabled:body+='<p class="muted">Für einen erneuten Abruf denselben Link nochmals hinzufügen. Falls die Bestandsliste nicht erreichbar ist, zunächst eine bekannte Anzeige desselben Verkäufers hinzufügen.</p>'
+    return rows,body+'</section>'
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version='AdsArchive'
     sys_version=''
@@ -249,18 +298,28 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.authenticated():return
         root=self.server.root
+        public=False
         try:
             path=urlsplit(self.path)
             query=parse_qs(path.query,max_num_fields=20)
+            route=path.path
+            public=route=='/public' or route.startswith('/public/')
+            sources=[];controls=''
+            if public:
+                root=root/'public'
+                route=route[len('/public'):] or '/'
+                sources,controls=public_sources(getattr(self.server,'public_root',None),getattr(self.server,'csrf_secret',b''),bool(getattr(self.server,'public_root',None)))
+                if route=='/' and not (root/'ads.sqlite3').exists():
+                    return self.reply(200,listing_page(None,query,True,sources,controls))
             with closing(db_open(root)) as db:
-                if path.path=='/':
-                    return self.reply(200,listing_page(db,query))
-                action=re.fullmatch(r'/ad/([0-9]+)/extend',path.path)
-                actions_root=getattr(self.server,'actions_root',None)
+                if route=='/':
+                    return self.reply(200,listing_page(db,query,public,sources,controls))
+                action=re.fullmatch(r'/ad/([0-9]+)/extend',route)
+                actions_root=None if public else getattr(self.server,'actions_root',None)
                 if action and actions_root:
                     body=confirmation_page(db,action[1],self.server.csrf_secret)
                     if body:return self.reply(200,body)
-                match=re.fullmatch(r'/ad/([0-9]+)(/json)?',path.path)
+                match=re.fullmatch(r'/ad/([0-9]+)(/json)?',route)
                 if match:
                     aid=match[1]
                     if match[2]:
@@ -268,22 +327,44 @@ class Handler(BaseHTTPRequestHandler):
                         v=db.execute('SELECT payload FROM ad_versions WHERE ad_id=? AND hash=?',(aid,key)).fetchone()
                         if v:return self.reply(200,v[0].encode(),'application/json',{'Content-Disposition':f'attachment; filename="ad-{aid}.json"'})
                     else:
-                        body=details(db,aid,query,actions_root)
+                        body=details(db,aid,query,actions_root,public,sources)
                         if body:return self.reply(200,body)
-                match=re.fullmatch(r'/image/([0-9a-f]{64})',path.path)
+                match=re.fullmatch(r'/image/([0-9a-f]{64})',route)
                 if match:
                     key=match[1]
                     v=db.execute('SELECT mime FROM ad_images WHERE hash=? LIMIT 1',(key,)).fetchone()
                     f=root/'images'/key
                     if v and v[0] in ('image/jpeg','image/png','image/gif','image/webp') and f.is_file() and not f.is_symlink():
                         return self.reply(200,f.read_bytes(),v[0])
-            return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))
+            return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>',public))
         except (sqlite3.Error,OSError,ValueError,TypeError,KeyError):
-            return self.reply(503,page('Archiv nicht verfügbar','<p>Archiv noch nicht verfügbar. Zunächst Anzeigensicherung ausführen.</p>'))
+            return self.reply(503,page('Archiv nicht verfügbar','<p>Archiv noch nicht verfügbar. Zunächst Anzeigensicherung ausführen.</p>',public))
 
+
+    def post_public(self):
+        root=getattr(self.server,'public_root',None)
+        if not root:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>',True))
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=8192 or self.headers.get_content_type()!='application/x-www-form-urlencoded':
+                raise ValueError('Bad form')
+            self.connection.settimeout(10)
+            fields=parse_qs(self.rfile.read(length).decode(),strict_parsing=True,max_num_fields=3,keep_blank_values=True)
+            if set(fields)!= {'url','label','token'} or any(len(v)!=1 for v in fields.values()):
+                raise ValueError('Bad form')
+            if not verify_token(self.server.csrf_secret,'public','sources',fields['token'][0]):
+                raise ValueError('Invalid token')
+            with closing(ads_actions.connect(root)) as db:
+                ads_public.add_source(db,fields['url'][0],fields['label'][0])
+            return self.reply(303,b'',extra={'Location':'/public'})
+        except (ValueError,TypeError):
+            return self.reply(400,page('Ungültiger Link','<p>Bitte einen gültigen öffentlichen Kleinanzeigen-Link oder eine Bestandsliste angeben und ggf. das Formular neu öffnen.</p><a class="link" href="/public">Zurück</a>',True))
+        except (sqlite3.Error,OSError):
+            return self.reply(503,page('Nicht verfügbar','<p>Importdienst nicht verfügbar.</p>',True))
 
     def do_POST(self):
         if not self.authenticated():return
+        if self.path=='/public/sources':return self.post_public()
         root=getattr(self.server,'actions_root',None)
         match=re.fullmatch(r'/ad/([0-9]+)/extend',self.path)
         if not root or not match:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))
@@ -333,6 +414,7 @@ def run():
     server.authorization=authorization
     server.root=Path(os.getenv('ADS_WEB_ROOT','/ads'))
     server.actions_root=Path(os.getenv('ADS_ACTIONS_ROOT','/actions')) if os.getenv('ADS_EXTEND_ENABLED')=='yes' else None
+    server.public_root=Path(os.getenv('ADS_ACTIONS_ROOT','/actions')) if os.getenv('ADS_PUBLIC_ENABLED')=='yes' else None
     server.csrf_secret=secrets.token_bytes(32)
     logging.warning('Ads web service on port 8080; use TLS proxy or private local access')
     server.serve_forever()

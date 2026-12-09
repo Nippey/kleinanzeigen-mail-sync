@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.11.0.** A self-hosted, append-only archive
+**Current application version: 0.12.0.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -84,6 +84,8 @@ Set these variables in the private `config.env` mounted by Compose. See
 | `IMAP_MAX_AUTO_APPEND` | `50` | Maximum eligible API candidates per automatic cycle (1–500) |
 | `ADS_ARCHIVE_ENABLED` | `no` | Optional read-only own-listing backup in backup or sync mode |
 | `ADS_EXTEND_ENABLED` | `no` | Opt-in manual ad renewal (also enable in ads-web and mount the action queue) |
+| `ADS_PUBLIC_ENABLED` | `no` | Opt-in public ad imports and seller monitoring (also enable in ads-web) |
+| `ADS_PUBLIC_SCAN_SECONDS` | `21600` | Public-source refresh interval (minimum 3600 seconds) |
 | `ADS_SCAN_SECONDS` | `21600` | Own-listing scan interval (minimum 3600 seconds) |
 
 The IMAP folder must already exist. Never use INBOX itself or the temporary
@@ -644,3 +646,65 @@ before confirming. The web action does not call a payment or purchase
 endpoint. Live extension has not yet been tested (offline tests use mocks).
 With the unsafe mode, protect every route, especially POST, behind authentik
 or another authenticated reverse proxy; do not allow direct access.
+
+### Public listings and seller monitoring (v0.12.0)
+
+The web interface has separate **Eigene Anzeigen** and **Fremde Anzeigen**
+tabs. Public listings are stored independently at `data/ads/public/ads.sqlite3`
+and `data/ads/public/images/`. Their detail pages, images and raw JSON
+downloads are separate, and no renewal or other remote write operation is
+available on the public tab. Public sources and local labels are stored in
+the existing `data/ads-actions/actions.sqlite3` queue (included in backups).
+Nothing is published to GitHub or sent to Kleinanzeigen beyond public GET
+requests; no additional account login is needed.
+
+Add to the worker's existing private config.env:
+
+```dotenv
+ADS_PUBLIC_ENABLED=yes
+ADS_PUBLIC_SCAN_SECONDS=21600
+```
+
+Add the same enable flag to ads-web's existing environment (or ads-web.env).
+Reuse the existing actions mount if manual renewal is already enabled:
+
+```yaml
+    environment:
+      ADS_PUBLIC_ENABLED: "yes"
+    volumes:
+      - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads:/ads:ro
+      - /mnt/user/appdata/kleinanzeigen-mail-sync/data/ads-actions:/actions
+```
+
+Keep any existing settings such as `ADS_WEB_UNSAFE` and
+`ADS_EXTEND_ENABLED`. Pull/recreate the archive worker first so it
+initializes the queue schema, then recreate ads-web. Do not mount the full
+data directory or account tokens into the web container.
+
+Open **Fremde Anzeigen** and use **Hinzufügen** with either a public
+`https://www.kleinanzeigen.de/s-anzeige/.../ID-category-location` link
+or a seller's `https://www.kleinanzeigen.de/s-bestandsliste.html?userId=ID`
+link. Give seller profiles an optional local label. For example, add a known
+individual listing first, then the seller's list. The seller filter
+groups by the user ID returned by the public ad detail, not by the label.
+Search and current/historical filters work as on the own-ad tab.
+
+The worker scans new sources when idle (typically within a few seconds),
+refreshes them at the configured interval, and preserves distinct snapshots
+and local images. Re-add the same URL to request an earlier refresh
+(minimum 60 seconds between scans of the same source). The public profile
+page is parsed conservatively, with bounded pagination; the details are
+retrieved from the unauthenticated public API. If the profile page cannot
+be read, a known public ad by that seller can provide a fallback through
+the public seller-other-ads endpoint. This fallback is explicitly marked
+partial, because completeness is not verified. Add an individual listing
+first if a profile cannot be loaded. A direct 404 marks a previously known
+listing as no longer publicly accessible; incomplete lists or failed
+requests do not delete stored ads. Own listings are excluded from the
+public import when recognized by archived ID or account owner. The two
+databases remain separate. Only public ads are included, never private
+messages, drafts or nonpublic account data.
+
+The new profile HTML parser and fallback have been tested offline, but
+not against the live account/profile. If unexpected errors occur, review
+the source status and worker logs (no private response bodies are logged).

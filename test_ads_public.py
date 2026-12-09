@@ -1,0 +1,127 @@
+from contextlib import closing
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock,patch
+from types import SimpleNamespace
+import ads_public
+import ads_archive
+import ads_actions
+import ads_web
+from http.client import HTTPConnection
+from http.server import ThreadingHTTPServer
+import threading
+import re
+from urllib.parse import urlencode
+
+
+def profile(uid,ids,pages=()):
+    cards=''.join(f'<li><article class="aditem" data-adid="{aid}"></article></li>' for aid in ids)
+    links=''.join(f'<a class="pagination-page" href="/s-bestandsliste.html?userId={uid}&amp;pageNum={page}">Page</a>' for page in pages)
+    return f'<section data-followed-user="{uid}"></section><ul id="page-searchresults-adtable">{cards}</ul>{links}<article class="aditem" data-adid="999"></article>'
+
+
+class PublicTest(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)/'ads'
+        self.public=self.root/'public'
+        self.queue=Path(tmp.name)/'actions'
+        with closing(ads_actions.connect(self.queue,True)):pass
+        self.api=Mock()
+        self.api._parse_ad.side_effect=lambda raw:SimpleNamespace(to_dict=lambda:{'title':raw['title'],'images':[]})
+    def raw(self,aid,uid='123',title='Public'):
+        return {'id':aid,'user-id':{'value':uid},'title':title}
+
+    def test_links_and_profile_pagination(self):
+        self.assertEqual(ads_public.source_from_url('https://www.kleinanzeigen.de/s-bestandsliste.html?userId=123'),('seller','123'))
+        self.assertEqual(ads_public.source_from_url('https://www.kleinanzeigen.de/s-anzeige/test/42-86-1854?utm_source=share'),('ad','42'))
+        for url in ('https://example.com/s-bestandsliste.html?userId=123','https://www.kleinanzeigen.de@evil.com/s-bestandsliste.html?userId=123','https://www.kleinanzeigen.de/s-bestandsliste.html?userId=12&userId=13'):
+            with self.assertRaises(ValueError):ads_public.source_from_url(url)
+        with patch('ads_public.time.sleep'):
+            self.assertEqual(ads_public.seller_inventory('123',lambda uid,page:profile(uid,['42'] if page==1 else ['43'],[2])),{'42','43'})
+        with self.assertRaises(ValueError):ads_public.seller_inventory('123',lambda *_:profile('321',['42']))
+        with self.assertRaises(ValueError):ads_public.seller_inventory('123',lambda *_:'<html>Access denied</html>')
+
+    def test_public_versions_and_disappearance(self):
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.api._fetch_ad_json.return_value=self.raw('42')
+            with patch.object(ads_public,'seller_inventory',return_value={'42'}):
+                self.assertEqual(ads_public.scan_source(db,self.public,self.api,'seller','123')['archived'],1)
+                self.api._fetch_ad_json.return_value=self.raw('42',title='Changed')
+                ads_public.scan_source(db,self.public,self.api,'seller','123')
+            with patch.object(ads_public,'seller_inventory',return_value=set()):
+                self.api._fetch_ad_json.return_value=None
+                ads_public.scan_source(db,self.public,self.api,'seller','123')
+            self.assertEqual(db.execute('SELECT present FROM ads').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM ad_versions').fetchone()[0],2)
+            self.api.extend_ad.assert_not_called()
+            self.assertFalse((self.root/'ads.sqlite3').exists())
+
+    def test_owner_exclusion_and_wrong_seller(self):
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.api._fetch_ad_json.return_value=self.raw('42')
+            self.assertEqual(ads_public.scan_source(db,self.public,self.api,'ad','42',owner='123')['archived'],0)
+            with patch.object(ads_public,'seller_inventory',return_value={'42'}):
+                with self.assertRaises(ValueError):ads_public.scan_source(db,self.public,self.api,'seller','999')
+            self.assertEqual(db.execute('SELECT count(*) FROM ads').fetchone()[0],0)
+
+    def test_fallback_is_partial(self):
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.api._fetch_ad_json.return_value=self.raw('42')
+            ads_public.scan_source(db,self.public,self.api,'ad','42')
+            self.api._get.return_value.json.return_value={ads_archive.ADS_NS:{'value':{'ad':[{'id':'43'}]}}}
+            self.api._fetch_ad_json.side_effect=lambda aid:self.raw(aid)
+            with patch.object(ads_public,'seller_inventory',side_effect=ValueError):
+                result=ads_public.scan_source(db,self.public,self.api,'seller','123')
+            self.assertTrue(result['partial'])
+            self.assertEqual(result['archived'],2)
+            self.api._get.assert_called_once_with('https://api.kleinanzeigen.de/api/ads/seller-other-ads/42.json')
+
+    def test_worker_source_and_web_isolation(self):
+        with closing(ads_archive.connect(self.root)) as db:
+            ads_archive.save_listing(db,'11',{'id':'11'},{'title':'Private own'},self.root/'images','today')
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-anzeige/test/42-86-01','')
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-bestandsliste.html?userId=123','Family')
+        self.api._fetch_ad_json.return_value=self.raw('42',title='Public table')
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        with closing(ads_public.connect_archive(self.public)) as db:
+            ads_public.save_public(db,self.public,self.api,'43',self.raw('43','321','Another seller'))
+        server=ThreadingHTTPServer(('127.0.0.1',0),ads_web.Handler)
+        server.root=self.root
+        server.authorization=None
+        server.actions_root=self.queue
+        server.public_root=self.queue
+        server.csrf_secret=b'test'
+        t=threading.Thread(target=server.serve_forever,daemon=True);t.start()
+        try:
+            def request(path,form=None):
+                c=HTTPConnection('127.0.0.1',server.server_port,timeout=5)
+                try:
+                    c.request('POST' if form else 'GET',path,body=urlencode(form) if form else None,headers={'Content-Type':'application/x-www-form-urlencoded'} if form else {})
+                    r=c.getresponse()
+                    return r.status,r.read()
+                finally:c.close()
+            self.assertIn(b'Private own',request('/')[1])
+            self.assertNotIn(b'Public table',request('/')[1])
+            body=request('/public?seller=123')[1]
+            self.assertIn(b'Public table',body)
+            self.assertIn(b'Family',body)
+            self.assertNotIn(b'Private own',body)
+            self.assertNotIn(b'Another seller',body)
+            self.assertIn(b'Another seller',request('/public')[1])
+            self.assertNotIn('/extend'.encode(),request('/public/ad/42')[1])
+            self.assertEqual(request('/public/ad/42/extend')[0],404)
+            self.assertEqual(request('/ad/42')[0],404)
+            self.assertEqual(request('/public/ad/11')[0],404)
+            self.assertEqual(request('/public/ad/42/extend',{'confirm':'yes'})[0],404)
+            token=re.search(rb'name="token" value="([^"]+)"',body)[1].decode()
+            form={'url':'https://www.kleinanzeigen.de/s-anzeige/test/44-86-01','label':'','token':'bad'}
+            self.assertEqual(request('/public/sources',form)[0],400)
+            form['token']=token
+            self.assertEqual(request('/public/sources',form)[0],303)
+            with closing(ads_actions.connect(self.queue)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM public_sources').fetchone()[0],3)
+        finally:server.shutdown();server.server_close();t.join()

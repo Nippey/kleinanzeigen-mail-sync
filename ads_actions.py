@@ -27,6 +27,11 @@ def connect(root,create=False):
                 id TEXT PRIMARY KEY, ad_id TEXT NOT NULL, version TEXT NOT NULL,
                 created REAL NOT NULL, expires REAL NOT NULL, updated REAL NOT NULL,
                 status TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS public_sources (
+                kind TEXT NOT NULL, source TEXT NOT NULL, label TEXT NOT NULL,
+                next_scan REAL NOT NULL, last_scan REAL NOT NULL, status TEXT NOT NULL,
+                PRIMARY KEY(kind,source))""")
+            db.execute("UPDATE public_sources SET status='error' WHERE status='running'")
             # An interrupted POST may already have reached the remote service.
             db.execute("UPDATE renewals SET status='uncertain',updated=? WHERE status='running'",(time.time(),))
     return db
