@@ -1,5 +1,6 @@
 from contextlib import closing
 import hashlib
+import time
 import json
 from pathlib import Path
 import tempfile
@@ -21,6 +22,20 @@ class AdArchiveTest(unittest.TestCase):
         self.api._parse_ad.side_effect=lambda raw:SimpleNamespace(to_dict=lambda:{
             'title':raw['title']['value'],'description':'Text <script>','price':15,
             'price_type':'FIXED','images':[]})
+    def test_schedule_uses_real_interval(self):
+        now=time.time()
+        with closing(ads_archive.connect(self.root)) as db:
+            with db:db.execute("INSERT INTO state VALUES ('last_scan',?)",(str(now),))
+            with patch.dict('os.environ',{'ADS_SCAN_SECONDS':'7200'}):
+                self.assertEqual(ads_archive.scan_due(db,now),now+7200)
+                ads_archive.write_sync_status(self.root,'idle',now+3600,3600,True,True,True)
+            status=json.loads((self.root/'sync-status.json').read_text())
+            self.assertEqual(status['own_next'],now+7200)
+            self.assertEqual(status['next_cycle'],now+3600)
+            self.assertIn('Nächster Nachrichten-Sync',ads_web.schedule_panel(self.root))
+            ads_archive.write_sync_status(self.root,'paused',None,3600,True,True,False)
+            self.assertIn('Pausiert',ads_web.schedule_panel(self.root))
+
     def test_versions_preserved_and_absence(self):
         with patch.object(ads_archive,'inventory',return_value={'42':self.raw}),patch.object(ads_archive,'own_detail',return_value=self.raw):
             self.assertEqual(ads_archive.backup(self.root,self.api,True)['versions'],1)

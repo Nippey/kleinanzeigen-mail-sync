@@ -1,6 +1,8 @@
 """Private listing archive browser; no access to account credentials."""
 import base64
 from contextlib import closing
+from datetime import datetime,timezone
+from zoneinfo import ZoneInfo,ZoneInfoNotFoundError
 from html import escape,unescape
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler,ThreadingHTTPServer
@@ -28,13 +30,13 @@ small,.muted{opacity:.72}input,select,button{font:inherit;padding:9px;border:1px
 button{background:var(--accent);color:white;cursor:pointer}form{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0}
 input{flex:1;min-width:140px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
 .card{border:1px solid #8885;border-radius:12px;overflow:hidden;padding:0;display:block;background:Canvas}
-.card:hover{border-color:var(--accent)}.card img,.placeholder{width:100%;height:174px;object-fit:contain;background:#8881;display:grid;place-items:center}
+.card:hover{border-color:var(--accent)}.card>a{display:block}.card img,.placeholder{width:100%;height:174px;object-fit:contain;background:#8881;display:grid;place-items:center}
 .pad{padding:14px}.badge{display:inline-block;font-size:12px;border:1px solid #8887;border-radius:16px;padding:2px 8px;margin-right:5px}
 .present{color:var(--accent)}.price{font-weight:700;font-size:1.2em}.gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(145px,1fr));gap:10px}
 .gallery img{width:100%;height:170px;object-fit:contain;border:1px solid #8885;border-radius:8px}
 .description{white-space:pre-wrap;overflow-wrap:anywhere;border:1px solid #8884;border-radius:10px;padding:16px}
 dl{display:grid;grid-template-columns:minmax(90px,1fr) 2fr;gap:8px;overflow-wrap:anywhere}dt{opacity:.7}dd{margin:0}
-.tabs{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}.tabs a{padding:10px 14px;border:1px solid #8886;border-radius:8px}.tabs a[aria-current="page"]{background:var(--accent);color:white}.sources{border:1px solid #8885;border-radius:10px;padding:14px;margin-bottom:20px}.actions{display:flex;gap:12px;flex-wrap:wrap}.item{margin-top:12px}.versions{display:flex;gap:8px;flex-wrap:wrap}
+.tabs{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:24px}.tabs a{padding:10px 14px;border:1px solid #8886;border-radius:8px}.tabs a[aria-current="page"]{background:var(--accent);color:white}.refresh{margin:8px 0}.refresh button{font-size:.85rem;padding:6px 10px}.schedule{border:1px solid #8885;border-radius:10px;padding:12px;margin:12px 0}.sources{border:1px solid #8885;border-radius:10px;padding:14px;margin-bottom:20px}.actions{display:flex;gap:12px;flex-wrap:wrap}.item{margin-top:12px}.versions{display:flex;gap:8px;flex-wrap:wrap}
 @media(max-width:480px){body{padding:12px}header{align-items:flex-start}h1{font-size:1.45rem}.grid{grid-template-columns:1fr}}
 """
 
@@ -115,7 +117,69 @@ def db_open(root):
     return db
 
 
-def listing_page(db,query,public=False,sources=(),controls=""):
+def date_label(timestamp):
+    if not timestamp:return 'Noch nicht gelaufen'
+    try:
+        try:zone=ZoneInfo(os.getenv('TZ','Europe/Berlin'))
+        except (ZoneInfoNotFoundError,ValueError):zone=timezone.utc
+        return datetime.fromtimestamp(float(timestamp),zone).strftime('%d.%m.%Y %H:%M %Z')
+    except (ValueError,TypeError,OverflowError,OSError):return 'Unbekannt'
+
+
+def due_label(timestamp):
+    if timestamp is None:return 'Nicht geplant'
+    if float(timestamp)<=time.time():return 'Fällig – wartet auf Worker'
+    return date_label(timestamp)
+
+
+def schedule_panel(root):
+    try:
+        state=json.loads((root/'sync-status.json').read_text())
+        phase=state['phase']
+        if phase=='paused':cycle='Pausiert – Worker neu starten'
+        elif phase=='running':cycle='Läuft / nächster Termin nach Abschluss'
+        else:cycle=due_label(state.get('next_cycle'))
+        if not state['own_enabled']:own='Deaktiviert / pausiert'
+        elif phase=='running':own='Wird im laufenden Zyklus geprüft'
+        elif phase=='paused':own='Pausiert'
+        else:own=due_label(state.get('own_next'))
+        imap=' · IMAP-Sync aktiv' if state.get('imap_enabled') else ''
+        public='Aktiv – siehe Quellen und Warteschlange' if state.get('public_enabled') and phase!='paused' else 'Deaktiviert / pausiert'
+        return f'<section class="schedule"><b>Geplanter Sync</b><p>Nächster Nachrichten-Sync: {esc(cycle)}{imap}<br>Eigene Anzeigen: {esc(own)}<br>Fremde Anzeigen: {esc(public)}</p><small>Worker-Stand: {esc(date_label(state["updated"]))}. Termine sind Schätzungen; laufende Aufgaben können den Start verschieben.</small></section>'
+    except (OSError,ValueError,TypeError,KeyError):
+        return '<p class="muted">Sync-Zeitplan noch nicht verfügbar – Archiv-Worker muss aktualisiert und gestartet sein.</p>'
+
+
+def refresh_button(secret,target,label):
+    token=confirmation_token(secret,'public','refresh')
+    return f'<form class="refresh" method="post" action="/public/refresh"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="target" value="{esc(target)}"><button>{esc(label)}</button></form>'
+
+
+def refresh_status(record):
+    if not record:return ''
+    status=record['status']
+    if status=='queued':return f'Vorgemerkt: {due_label(record["due"])}'
+    if status=='running':return 'Wird aktualisiert'
+    return f'{PUBLIC_STATUS.get(status,status)} · {date_label(record["last_scan"])}'
+
+
+def ad_schedule(aid,uid,sources,record):
+    times=[r['next_scan'] for r in sources if (r['kind']=='ad' and r['source']==aid) or (r['kind']=='seller' and r['source']==uid)]
+    if record and record['status']=='queued':times.append(record['due'])
+    return due_label(min(times)) if times else 'Kein automatischer Abruf geplant'
+
+
+def refresh_control(root):
+    if not root:return {}
+    try:
+        with closing(ads_actions.connect(root)) as db:
+            return {r['ad_id']:r for r in db.execute('SELECT * FROM public_refresh')}
+    except (sqlite3.Error,OSError,ValueError):return {}
+
+
+
+def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secret=None,schedule=""):
+    refresh=refresh or {}
     prefix="/public" if public else ""
     seller=query.get("seller",["all"])[0]
     labels={r["source"]:r["label"] or "Verkäufer "+r["source"] for r in sources if r["kind"]=="seller"}
@@ -142,24 +206,38 @@ def listing_page(db,query,public=False,sources=(),controls=""):
         if q.casefold() not in (' '.join(str(meta.get(k) or '') for k in ('title','description','city','zip_code'))+' '+r['id']).casefold(): continue
         thumb=r['thumb']
         image=f'<img src="{prefix}/image/{esc(thumb)}" alt="" loading="lazy">' if thumb and re.fullmatch('[a-f0-9]{64}',thumb) else '<div class="placeholder">Kein Bild gespeichert</div>'
-        cards.append(f'<a class="card" href="{prefix}/ad/{esc(r["id"])}">{image}<div class="pad">{badge(r["present"],meta,public)}'
+        card=(f'<a href="{prefix}/ad/{esc(r["id"])}">{image}<div class="pad">{badge(r["present"],meta,public)}'
                      f'<h3>{esc(meta.get("title") or "Ohne Titel")}</h3><div class="price">{esc(price(meta))}</div>'
                      f'<small>{esc(labels.get(uid,"Verkäufer "+uid))+" · " if public else ""}{esc(meta.get("zip_code"))} {esc(meta.get("city"))} · {r["versions"]} Version(en)</small>'
                      f'<p class="muted"><small>Zuletzt gesehen: {esc(r["last_seen"][:10])}</small></p></div></a>')
+        if public:
+            rec=refresh.get(r['id'])
+            card+=f'<div class="pad"><small>Nächster geplanter Abruf: {esc(ad_schedule(r["id"],uid,sources,rec))}</small>'
+            if rec:card+=f'<p class="muted"><small>{esc(refresh_status(rec))}</small></p>'
+            if secret and (not rec or rec['status'] not in ('queued','running')):
+                card+=refresh_button(secret,'ad:'+r['id'],'Aktualisieren')
+            card+='</div>'
+        cards.append('<div class="card">'+card+'</div>')
     options=''.join(f'<option value="{v}"'+(' selected' if status==v else '')+f'>{label}</option>' for v,label in [('all','Alle'),('present','Öffentlich abrufbar' if public else 'Im Konto sichtbar'),('absent','Historisch / nicht sichtbar')])
     body=f'<h2>{"Fremde Anzeigen" if public else "Eigene Anzeigen"}</h2><p><b>{total}</b> Anzeigen im Archiv · <b>{present}</b> {"öffentlich abrufbar" if public else "im Konto sichtbar"} · <b>{total-present}</b> historisch</p>'
-    body+=controls
+    body+=schedule+controls
+    if public:
+        due=[row['next_scan'] for row in sources]+[row['due'] for row in refresh.values() if row['status']=='queued']
+        waiting=sum(r['status']=='queued' for r in refresh.values())
+        running=sum(r['status']=='running' for r in refresh.values())
+        body+=f'<p><b>Nächster fremder Sync:</b> {esc(due_label(min(due) if due else None))} · {waiting} vorgemerkt · {running} in Bearbeitung</p>'
+        if secret and total:body+=refresh_button(secret,'all','Alle Anzeigen aktualisieren')
     seller_filter=''
     if public:
         seller_filter='<select name="seller" aria-label="Verkäufer"><option value="all">Alle Verkäufer</option>'+''.join(
             f'<option value="{esc(uid)}"'+(' selected' if seller==uid else '')+f'>{esc(labels.get(uid,"Verkäufer "+uid))}</option>' for uid in sorted(sellers))+'</select>'
-    if not last: body+='<p class="muted">Noch kein vollständiger Scan abgeschlossen.</p>'
+    if not last: body+='<p class="muted">Noch kein Abruf abgeschlossen.</p>'
     body+=f'<form method="get" action="{prefix or "/"}"><input name="q" value="{esc(q)}" placeholder="Titel, Beschreibung, Ort oder ID" aria-label="Suche"><select name="status" aria-label="Status">{options}</select>{seller_filter}<button>Filtern</button></form>'
     body+=f'<p class="muted">{len(cards)} Treffer</p><div class="grid">'+(''.join(cards) or '<p>Keine passenden Anzeigen.</p>')+'</div>'
     return page('Übersicht',body,public)
 
 
-def details(db,aid,query,actions_root=None,public=False,sources=()):
+def details(db,aid,query,actions_root=None,public=False,sources=(),refresh=None,secret=None):
     prefix="/public" if public else ""
     ad=db.execute('SELECT * FROM ads WHERE id=?',(aid,)).fetchone()
     if not ad: return None
@@ -178,6 +256,11 @@ def details(db,aid,query,actions_root=None,public=False,sources=()):
         uid=str(meta.get('seller_id') or '')
         label=next((r['label'] for r in sources if r['kind']=='seller' and r['source']==uid and r['label']),uid)
         fields.insert(0,('Verkäufer',label))
+        rec=(refresh or {}).get(aid)
+        fields.append(('Nächster Abruf',ad_schedule(aid,uid,sources,rec)))
+        if rec:fields.append(('Manueller Abruf',refresh_status(rec)))
+        if secret and (not rec or rec['status'] not in ('queued','running')):
+            body+=refresh_button(secret,'ad:'+aid,'Anzeige aktualisieren')
     fields.extend((str(k),val) for k,val in (meta.get('attributes') or {}).items())
     body+='<h3>Details</h3><dl>'+''.join(f'<dt>{esc(k)}</dt><dd>{esc(val or "–")}</dd>' for k,val in fields)+'</dl>'
     body+='<h3>Versionshistorie</h3><p class="muted">Unterschiedliche gespeicherte API-Datenstände; Änderungen können auch technische Metadaten betreffen.</p><div class="versions">'
@@ -248,7 +331,8 @@ def confirmation_page(db,aid,secret):
 
 PUBLIC_STATUS={'pending':'Vorgemerkt','running':'Wird archiviert','ok':'Letzter Abruf erfolgreich',
                'partial':'Teilabruf über bekannte Anzeige – Vollständigkeit nicht bestätigt',
-               'error':'Abruf fehlgeschlagen – vorhandenes Archiv bleibt erhalten'}
+               'error':'Abruf fehlgeschlagen – vorhandenes Archiv bleibt erhalten',
+               'unavailable':'Anzeige nicht öffentlich abrufbar'}
 
 
 def public_sources(root,secret,enabled):
@@ -257,7 +341,7 @@ def public_sources(root,secret,enabled):
         with closing(ads_actions.connect(root)) as db:
             rows=db.execute('SELECT * FROM public_sources ORDER BY kind,label,source').fetchall()
     except (sqlite3.Error,OSError,ValueError):
-        return [],'<p class="muted">Importdienst noch nicht verfügbar.</p>'
+        return [],'<p class="muted">Importdienst noch nicht verfügbar. Bitte Worker-Version, ADS_PUBLIC_ENABLED und /actions-Mount prüfen (Datenbank bzw. Schema fehlt oder ist nicht zugreifbar).</p>'
     body='<section class="sources"><h3>Beobachtete Quellen</h3>'
     if enabled:
         token=confirmation_token(secret,'public','sources')
@@ -267,9 +351,10 @@ def public_sources(root,secret,enabled):
         kind='Verkäufer' if row['kind']=='seller' else 'Einzelanzeige'
         label=row['label'] or row['source']
         state=PUBLIC_STATUS.get(row['status'],row['status'])
-        body+=f'<p><b>{esc(label)}</b> <small>{kind} · {esc(row["source"])} · {esc(state)}</small></p>'
+        body+=f'<p><b>{esc(label)}</b> <small>{kind} · {esc(row["source"])} · {esc(state)}<br>Letzter Abruf: {esc(date_label(row["last_scan"]))} · Nächster Abruf: {esc(due_label(row["next_scan"]))}</small></p>'
     if not rows:body+='<p class="muted">Noch keine Quellen hinterlegt.</p>'
-    if enabled:body+='<p class="muted">Für einen erneuten Abruf denselben Link nochmals hinzufügen. Falls die Bestandsliste nicht erreichbar ist, zunächst eine bekannte Anzeige desselben Verkäufers hinzufügen.</p>'
+    if enabled and rows:body+=refresh_button(secret,'sources','Alle Quellen aktualisieren')
+    if enabled:body+='<p class="muted">Quellen werden regelmäßig geprüft. Falls die Bestandsliste nicht erreichbar ist, zunächst eine bekannte Anzeige desselben Verkäufers hinzufügen.</p>'
     return rows,body+'</section>'
 
 
@@ -304,16 +389,26 @@ class Handler(BaseHTTPRequestHandler):
             query=parse_qs(path.query,max_num_fields=20)
             route=path.path
             public=route=='/public' or route.startswith('/public/')
-            sources=[];controls=''
+            sources=[];controls='';refresh={};secret=None
+            schedule=schedule_panel(root) if route in ('/','/public','/public/') else ''
             if public:
                 root=root/'public'
                 route=route[len('/public'):] or '/'
-                sources,controls=public_sources(getattr(self.server,'public_root',None),getattr(self.server,'csrf_secret',b''),bool(getattr(self.server,'public_root',None)))
+                public_root=getattr(self.server,'public_root',None)
+                sources,controls=public_sources(public_root,getattr(self.server,'csrf_secret',b''),bool(public_root))
+                if public_root:
+                    refresh=refresh_control(public_root)
+                    # Forms are enabled only once the worker has initialized the schema.
+                    try:
+                        with closing(ads_actions.connect(public_root)) as queue:
+                            queue.execute('SELECT 1 FROM public_refresh LIMIT 1')
+                        secret=self.server.csrf_secret
+                    except (sqlite3.Error,OSError,ValueError):pass
                 if route=='/' and not (root/'ads.sqlite3').exists():
-                    return self.reply(200,listing_page(None,query,True,sources,controls))
+                    return self.reply(200,listing_page(None,query,True,sources,controls,refresh,secret,schedule))
             with closing(db_open(root)) as db:
                 if route=='/':
-                    return self.reply(200,listing_page(db,query,public,sources,controls))
+                    return self.reply(200,listing_page(db,query,public,sources,controls,refresh,secret,schedule))
                 action=re.fullmatch(r'/ad/([0-9]+)/extend',route)
                 actions_root=None if public else getattr(self.server,'actions_root',None)
                 if action and actions_root:
@@ -327,7 +422,7 @@ class Handler(BaseHTTPRequestHandler):
                         v=db.execute('SELECT payload FROM ad_versions WHERE ad_id=? AND hash=?',(aid,key)).fetchone()
                         if v:return self.reply(200,v[0].encode(),'application/json',{'Content-Disposition':f'attachment; filename="ad-{aid}.json"'})
                     else:
-                        body=details(db,aid,query,actions_root,public,sources)
+                        body=details(db,aid,query,actions_root,public,sources,refresh,secret)
                         if body:return self.reply(200,body)
                 match=re.fullmatch(r'/image/([0-9a-f]{64})',route)
                 if match:
@@ -362,9 +457,43 @@ class Handler(BaseHTTPRequestHandler):
         except (sqlite3.Error,OSError):
             return self.reply(503,page('Nicht verfügbar','<p>Importdienst nicht verfügbar.</p>',True))
 
+    def post_refresh(self):
+        root=getattr(self.server,'public_root',None)
+        if not root:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>',True))
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=4096 or self.headers.get_content_type()!='application/x-www-form-urlencoded':
+                raise ValueError('Bad form')
+            self.connection.settimeout(10)
+            fields=parse_qs(self.rfile.read(length).decode(),strict_parsing=True,max_num_fields=2)
+            if set(fields)!= {'target','token'} or any(len(v)!=1 for v in fields.values()):
+                raise ValueError('Bad form')
+            if not verify_token(self.server.csrf_secret,'public','refresh',fields['token'][0]):
+                raise ValueError('Invalid token')
+            target=fields['target'][0]
+            location='/public'
+            if target=='sources':
+                with closing(ads_actions.connect(root)) as db:ads_public.refresh_sources(db)
+            else:
+                with closing(db_open(self.server.root/'public')) as archive:
+                    if target=='all':ids=[r[0] for r in archive.execute('SELECT id FROM ads')]
+                    elif target.startswith('ad:'):
+                        aid=ads_public.numeric(target[3:])
+                        if not archive.execute('SELECT 1 FROM ads WHERE id=?',(aid,)).fetchone():raise ValueError('Unknown public ad')
+                        ids=[aid];location='/public/ad/'+aid
+                    else:raise ValueError('Invalid target')
+                with closing(ads_actions.connect(root)) as db:ads_public.queue_refresh(db,ids)
+            return self.reply(303,b'',extra={'Location':location})
+        except (ValueError,TypeError):
+            return self.reply(400,page('Ungültige Anfrage','<p>Aktualisierung nicht vorgemerkt. Bitte Formular neu öffnen.</p>',True))
+        except (sqlite3.Error,OSError):
+            return self.reply(503,page('Nicht verfügbar','<p>Importdienst nicht verfügbar.</p>',True))
+
+
     def do_POST(self):
         if not self.authenticated():return
         if self.path=='/public/sources':return self.post_public()
+        if self.path=='/public/refresh':return self.post_refresh()
         root=getattr(self.server,'actions_root',None)
         match=re.fullmatch(r'/ad/([0-9]+)/extend',self.path)
         if not root or not match:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))

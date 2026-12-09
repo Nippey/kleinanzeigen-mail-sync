@@ -56,6 +56,27 @@ def add_source(db,url,label):
     return kind,source
 
 
+def queue_refresh(db,ids,now=None):
+    """Deduplicate one-shot refreshes, keep subscriptions unchanged."""
+    now=time.time() if now is None else now
+    ids={numeric(aid) for aid in ids}
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        for aid in ids:
+            db.execute("""INSERT INTO public_refresh VALUES (?,?,0,'queued')
+                ON CONFLICT(ad_id) DO UPDATE SET due=max(public_refresh.last_scan+60,excluded.due),
+                status='queued' WHERE public_refresh.status NOT IN ('queued','running')""",(aid,now))
+    return len(ids)
+
+
+def refresh_sources(db,now=None):
+    now=time.time() if now is None else now
+    with db:
+        db.execute("""UPDATE public_sources SET next_scan=min(next_scan,max(last_scan+60,?))
+            WHERE status<>'running'""",(now,))
+
+
+
 class SellerPage(HTMLParser):
     """Accept only listing cards in the named result list and a matching profile."""
     def __init__(self,uid):
@@ -208,9 +229,15 @@ def process_one(actions_root=ads_actions.ROOT,root=ROOT,api=None):
     with closing(ads_actions.connect(actions_root)) as queue:
         with queue:
             queue.execute('BEGIN IMMEDIATE')
-            row=queue.execute('SELECT * FROM public_sources WHERE next_scan<=? ORDER BY next_scan,kind,source LIMIT 1',(now,)).fetchone()
-            if row is None:return False
-            queue.execute("UPDATE public_sources SET next_scan=?,last_scan=?,status='running' WHERE kind=? AND source=?",(now+interval,now,row['kind'],row['source']))
+            manual=queue.execute("SELECT * FROM public_refresh WHERE status='queued' AND due<=? ORDER BY due,ad_id LIMIT 1",(now,)).fetchone()
+            if manual:
+                queue.execute("UPDATE public_refresh SET last_scan=?,status='running' WHERE ad_id=?",(now,manual['ad_id']))
+                kind,source='ad',manual['ad_id']
+            else:
+                row=queue.execute('SELECT * FROM public_sources WHERE next_scan<=? ORDER BY next_scan,kind,source LIMIT 1',(now,)).fetchone()
+                if row is None:return False
+                kind,source=row['kind'],row['source']
+                queue.execute("UPDATE public_sources SET next_scan=?,last_scan=?,status='running' WHERE kind=? AND source=?",(now+interval,now,kind,source))
         status='error'
         try:
             own_ids=set();owner=None
@@ -224,12 +251,16 @@ def process_one(actions_root=ads_actions.ROOT,root=ROOT,api=None):
                 from kleinanzeigen_api import KleinanzeigenAPI
                 api=KleinanzeigenAPI(max_retries=1)
             with closing(connect_archive(root)) as db:
-                result=scan_source(db,root,api,row['kind'],row['source'],own_ids,owner)
+                if manual and not db.execute('SELECT 1 FROM ads WHERE id=?',(source,)).fetchone():
+                    raise ValueError('Unknown archived public ad')
+                result=scan_source(db,root,api,kind,source,own_ids,owner)
                 with db:db.execute("INSERT OR REPLACE INTO state VALUES ('last_scan',?)",(str(time.time()),))
-            status='partial' if result['partial'] else 'ok'
+            status='partial' if result['partial'] else ('unavailable' if kind=='ad' and result['unavailable'] else 'ok')
             logging.info('Public ad scan result: %s',ads_archive.encode(result))
         except Exception as e:
             logging.warning('Public ad scan failed (%s); existing data retained',type(e).__name__)
         finally:
-            with queue:queue.execute('UPDATE public_sources SET status=? WHERE kind=? AND source=?',(status,row['kind'],row['source']))
+            with queue:
+                if manual:queue.execute('UPDATE public_refresh SET status=? WHERE ad_id=?',(status,source))
+                else:queue.execute('UPDATE public_sources SET status=? WHERE kind=? AND source=?',(status,kind,source))
         return True

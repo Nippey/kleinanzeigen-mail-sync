@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.12.0.** A self-hosted, append-only archive
+**Current application version: 0.13.0.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -708,3 +708,33 @@ messages, drafts or nonpublic account data.
 The new profile HTML parser and fallback have been tested offline, but
 not against the live account/profile. If unexpected errors occur, review
 the source status and worker logs (no private response bodies are logged).
+
+### Sync schedule and manual public refresh (v0.13.0)
+
+The overview shows the next estimated regular message sync and own-ad
+backup cycle, plus the time of the next scheduled public source, number
+of queued one-shot refreshes, and last/next times for individual sources.
+The worker atomically publishes a small non-sensitive scheduling status
+file at `data/ads/sync-status.json`. The schedule is based on the actual
+worker configuration (including shorter retries for missing own-ad
+images), not duplicated web settings. Long-running jobs can delay the
+estimated times. A paused or overdue worker is indicated accordingly.
+Dates are rendered in `TZ` (defaults to Europe/Berlin; UTC if tzdata is
+unavailable).
+
+Public sources are recurring, not one-time imports. By default the worker
+checks each source every six hours (`ADS_PUBLIC_SCAN_SECONDS`).
+Use **Aktualisieren** on a public card or detail page to queue an immediate
+one-shot GET for that archived listing, including historical listings.
+**Alle Anzeigen aktualisieren** queues every archived public ad, regardless
+of UI filters. **Alle Quellen aktualisieren** moves existing seller and
+individual-ad subscriptions forward, allowing discovery of new listings.
+One-shot requests are deduplicated and subject to a 60-second cooldown
+between manual attempts for the same ad; they do not create subscriptions
+or affect the regular source schedule. The worker processes requests
+serially when idle and records the result. Refresh the browser to see
+status changes. These operations do not renew or write to Kleinanzeigen.
+
+No new mounts or flags are required. Recreate both worker and web service
+after pulling the updated image; the worker creates the new local queue
+table automatically while preserving the previous schema and data.

@@ -79,6 +79,37 @@ class PublicTest(unittest.TestCase):
             self.assertEqual(result['archived'],2)
             self.api._get.assert_called_once_with('https://api.kleinanzeigen.de/api/ads/seller-other-ads/42.json')
 
+    def test_manual_refresh_dedup_and_no_new_subscription(self):
+        with closing(ads_public.connect_archive(self.public)) as db:
+            ads_public.save_public(db,self.public,self.api,'42',self.raw('42'))
+            ads_public.save_public(db,self.public,self.api,'43',self.raw('43'))
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.queue_refresh(db,['42','42','43'],now=100)
+            ads_public.queue_refresh(db,['42'],now=101)
+            self.assertEqual(db.execute('SELECT count(*) FROM public_refresh').fetchone()[0],2)
+            self.assertEqual(db.execute("SELECT due FROM public_refresh WHERE ad_id='42'").fetchone()[0],100)
+        self.api._fetch_ad_json.side_effect=lambda aid:self.raw(aid,title='Refreshed')
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        self.assertFalse(ads_public.process_one(self.queue,self.public,self.api))
+        with closing(ads_actions.connect(self.queue)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM public_refresh WHERE status='ok'").fetchone()[0],2)
+            self.assertEqual(db.execute('SELECT count(*) FROM public_sources').fetchone()[0],0)
+            last=db.execute("SELECT last_scan FROM public_refresh WHERE ad_id='42'").fetchone()[0]
+            ads_public.queue_refresh(db,['42'],now=last+1)
+            self.assertEqual(db.execute("SELECT due FROM public_refresh WHERE ad_id='42'").fetchone()[0],last+60)
+        self.api.extend_ad.assert_not_called()
+
+    def test_refresh_sources_preserves_running_and_cooldown(self):
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-bestandsliste.html?userId=123','Test')
+            with db:db.execute("UPDATE public_sources SET next_scan=10000,last_scan=100,status='ok'")
+            ads_public.refresh_sources(db,now=110)
+            self.assertEqual(db.execute('SELECT next_scan FROM public_sources').fetchone()[0],160)
+            with db:db.execute("UPDATE public_sources SET next_scan=10000,status='running'")
+            ads_public.refresh_sources(db,now=500)
+            self.assertEqual(db.execute('SELECT next_scan FROM public_sources').fetchone()[0],10000)
+
     def test_worker_source_and_web_isolation(self):
         with closing(ads_archive.connect(self.root)) as db:
             ads_archive.save_listing(db,'11',{'id':'11'},{'title':'Private own'},self.root/'images','today')
@@ -122,6 +153,17 @@ class PublicTest(unittest.TestCase):
             self.assertEqual(request('/public/sources',form)[0],400)
             form['token']=token
             self.assertEqual(request('/public/sources',form)[0],303)
+            refresh_token=ads_web.confirmation_token(server.csrf_secret,'public','refresh')
+            self.assertIn('Alle Anzeigen aktualisieren'.encode(),body)
+            self.assertIn('Nächster geplanter Abruf'.encode(),body)
+            self.assertEqual(request('/public/refresh',{'target':'ad:11','token':refresh_token})[0],400)
+            self.assertEqual(request('/public/refresh',{'target':'ad:42','token':'bad'})[0],400)
+            self.assertEqual(request('/public/refresh',{'target':'ad:42','token':refresh_token})[0],303)
+            self.assertEqual(request('/public/refresh',{'target':'all','token':refresh_token})[0],303)
+            self.assertIn('Vorgemerkt'.encode(),request('/public/ad/42')[1])
+            with closing(ads_actions.connect(self.queue)) as db:
+                self.assertEqual({r[0] for r in db.execute('SELECT ad_id FROM public_refresh')},{'42','43'})
+
             with closing(ads_actions.connect(self.queue)) as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM public_sources').fetchone()[0],3)
         finally:server.shutdown();server.server_close();t.join()

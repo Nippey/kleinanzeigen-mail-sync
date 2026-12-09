@@ -31,6 +31,10 @@ def connect(root,create=False):
                 kind TEXT NOT NULL, source TEXT NOT NULL, label TEXT NOT NULL,
                 next_scan REAL NOT NULL, last_scan REAL NOT NULL, status TEXT NOT NULL,
                 PRIMARY KEY(kind,source))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS public_refresh (
+                ad_id TEXT PRIMARY KEY, due REAL NOT NULL, last_scan REAL NOT NULL,
+                status TEXT NOT NULL)""")
+            db.execute("UPDATE public_refresh SET status='queued' WHERE status='running'")
             db.execute("UPDATE public_sources SET status='error' WHERE status='running'")
             # An interrupted POST may already have reached the remote service.
             db.execute("UPDATE renewals SET status='uncertain',updated=? WHERE status='running'",(time.time(),))

@@ -204,6 +204,47 @@ def save_listing(db,aid,raw,listing,folder,now,fetch=get_image):
     return saved,pending
 
 
+def scan_due(db,now=None):
+    """Earliest next own-ad scan, including the pending-image retry rule."""
+    now=time.time() if now is None else now
+    prior=db.execute("SELECT value FROM state WHERE key='last_scan'").fetchone()
+    seconds=max(3600,int(os.getenv('ADS_SCAN_SECONDS','21600')))
+    pending=db.execute('SELECT 1 FROM ad_images i JOIN ads a ON a.id=i.ad_id AND a.latest=i.version WHERE a.present=1 AND i.hash IS NULL LIMIT 1').fetchone()
+    if pending:seconds=min(seconds,3600)
+    if not prior or float(prior[0])>now:return now
+    return float(prior[0])+seconds
+
+
+def write_sync_status(root,phase,next_cycle,interval,own_enabled,public_enabled,imap_enabled):
+    """Publish scheduling information only; failure must not stop backups."""
+    import math
+    root=Path(root)
+    try:
+        root.mkdir(parents=True,exist_ok=True)
+        now=time.time()
+        own_next=None
+        if own_enabled and next_cycle is not None:
+            due=now
+            if (root/'ads.sqlite3').exists():
+                with closing(sqlite3.connect((root/'ads.sqlite3').resolve().as_uri()+'?mode=ro',uri=True)) as db:
+                    due=scan_due(db,now)
+            # The worker checks own ads once per normal cycle. Actual execution
+            # can be later because message and other jobs take time.
+            own_next=next_cycle+max(0,math.ceil((due-next_cycle)/interval))*interval
+        data={'phase':phase,'updated':now,'next_cycle':next_cycle,
+              'own_enabled':own_enabled,'own_next':own_next,
+              'public_enabled':public_enabled,'imap_enabled':imap_enabled}
+        with tempfile.NamedTemporaryFile(dir=root,delete=False) as temp:
+            path=Path(temp.name)
+            try:
+                temp.write(encode(data).encode());temp.flush()
+                path.replace(root/'sync-status.json')
+            finally:path.unlink(missing_ok=True)
+    except (OSError,ValueError,sqlite3.Error):
+        logging.warning('Cannot publish worker scheduling status')
+
+
+
 def backup(root=ROOT,api=None,force=False):
     import fcntl
     root=Path(root)
@@ -211,11 +252,8 @@ def backup(root=ROOT,api=None,force=False):
     with (root/'scan.lock').open('a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         with closing(connect(root)) as db:
-            prior=db.execute("SELECT value FROM state WHERE key='last_scan'").fetchone()
-            seconds=max(3600,int(os.getenv('ADS_SCAN_SECONDS','21600')))
-            pending_images=db.execute('SELECT 1 FROM ad_images i JOIN ads a ON a.id=i.ad_id AND a.latest=i.version WHERE a.present=1 AND i.hash IS NULL LIMIT 1').fetchone()
-            if pending_images: seconds=min(seconds,3600)
-            if not force and prior and 0<=time.time()-float(prior[0])<seconds:
+            now=time.time()
+            if not force and now<scan_due(db,now):
                 return {'skipped':True}
             if api is None:
                 from kleinanzeigen_api import KleinanzeigenAPI,Authenticator

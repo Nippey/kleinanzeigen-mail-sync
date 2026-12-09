@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 os.umask(0o077)
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
-VERSION = "0.12.0"
+VERSION = "0.13.0"
 
 def digest(s): return hashlib.sha256(s.encode()).hexdigest()
 def dump(x): return json.dumps(x, ensure_ascii=False, sort_keys=True, default=str)
@@ -235,7 +235,13 @@ def main():
     logging.info('Full scan interval: %d seconds', max(3600,int(os.getenv('FULL_SCAN_SECONDS','86400'))))
     logging.info('Attachment download: %s', 'enabled' if os.getenv('DOWNLOAD_ATTACHMENTS','yes')=='yes' else 'disabled')
     db=db_open('/data/archive.sqlite3')
+    from ads_archive import ROOT as ads_root,write_sync_status
+    report_schedule=mode in ('backup','sync') and (ads_enabled or public_enabled or ads_root.exists())
+    def report(phase,next_cycle=None):
+        if report_schedule:
+            write_sync_status(ads_root,phase,next_cycle,interval,ads_enabled,public_enabled,sync_enabled)
     while True:
+        report('running')
         try:
             if mode in ('backup','sync'):
                 sync_enabled=backup_cycle(db,sync_enabled)
@@ -252,14 +258,17 @@ def main():
             import traceback
             for frame in traceback.extract_tb(e.__traceback__):
                 logging.error('Location: %s:%d (%s)',Path(frame.filename).name,frame.lineno,frame.name)
+            report('paused')
             # Keep container alive without retrying until manually restarted.
             while True: time.sleep(3600)
+        next_cycle=time.time()+interval
+        report('idle',next_cycle)
         if (actions_enabled and ads_enabled) or public_enabled:
             deadline=time.monotonic()+interval
             while time.monotonic()<deadline:
                 if actions_enabled and ads_enabled:
                     try:
-                        ads_actions.process_one()
+                        if ads_actions.process_one():report('idle',next_cycle)
                     except Exception as e:
                         logging.error('Ad renewal queue paused (%s); restart to resume',type(e).__name__)
                         actions_enabled=False
@@ -269,6 +278,7 @@ def main():
                     except Exception as e:
                         logging.error('Public ad queue paused (%s); restart to resume',type(e).__name__)
                         public_enabled=False
+                        report('idle',next_cycle)
                 if not ((actions_enabled and ads_enabled) or public_enabled):break
                 time.sleep(min(5,max(0,deadline-time.monotonic())))
             if not ((actions_enabled and ads_enabled) or public_enabled):time.sleep(max(0,deadline-time.monotonic()))
