@@ -25,7 +25,7 @@ STYLE="""
 :root{color-scheme:light dark;font:16px system-ui;--accent:#27834e}
 body{max-width:1150px;margin:auto;padding:20px;line-height:1.55}
 header{display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid #8885;margin-bottom:20px}
-h1,h2,h3{line-height:1.25}a{color:inherit;text-decoration:none}a.link{text-decoration:underline}
+h1,h2,h3{line-height:1.25}a{color:inherit;text-decoration:none}a.link{text-decoration:underline}.delete-link{display:inline-block;font-size:.85rem;padding:6px 10px;border:1px solid #b66;border-radius:8px}.delete-link:hover{background:#b662}
 small,.muted{opacity:.72}input,select,button{font:inherit;padding:9px;border:1px solid #8888;border-radius:8px;background:Canvas;color:CanvasText}
 button{background:var(--accent);color:white;cursor:pointer}form{display:flex;gap:8px;flex-wrap:wrap;margin:20px 0}
 input{flex:1;min-width:140px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px}
@@ -155,6 +155,43 @@ def refresh_button(secret,target,label):
     return f'<form class="refresh" method="post" action="/public/refresh"><input type="hidden" name="token" value="{esc(token)}"><input type="hidden" name="target" value="{esc(target)}"><button>{esc(label)}</button></form>'
 
 
+def delete_link(kind,source):
+    return f'<p><a class="delete-link" href="/public/delete/{esc(kind)}/{esc(source)}">{"Verkäufer löschen" if kind=="seller" else "Anzeige löschen"}</a></p>'
+
+
+def delete_status(status):
+    if status in ('queued','running'):return '<p class="muted">Löschung vorgemerkt / läuft</p>'
+    if status=='error':return '<p class="muted">Löschung fehlgeschlagen</p>'
+    return ''
+
+
+def delete_target(root,queue,kind,source):
+    source=ads_public.numeric(source)
+    if kind not in ('ad','seller'):raise ValueError('Invalid target')
+    rec=queue.execute('SELECT label FROM public_sources WHERE kind=? AND source=?',(kind,source)).fetchone()
+    if kind=='ad' and (root/'ads.sqlite3').exists():
+        with closing(db_open(root)) as archive:
+            row=archive.execute('SELECT v.metadata FROM ads a JOIN ad_versions v ON v.ad_id=a.id AND v.hash=a.latest WHERE a.id=?',(source,)).fetchone()
+        if row:return json.loads(row['metadata']).get('title') or source
+    return (rec['label'] or source) if rec else None
+
+
+def delete_confirmation(root,queue,secret,kind,source):
+    label=delete_target(root,queue,kind,source)
+    if label is None:return None
+    token=confirmation_token(secret,source,'delete:'+kind)
+    if kind=='seller':
+        title='Verkäufer löschen'
+        note='Die Beobachtung dieses Verkäuferprofils wird beendet. Bereits archivierte Anzeigen und separat hinzugefügte Einzelanzeigen bleiben erhalten.'
+    else:
+        title='Anzeige löschen'
+        note='Alle lokal gespeicherten Versionen dieser Anzeige werden gelöscht. Bilder werden entfernt, sofern keine andere Anzeige darauf verweist. Eine Einzelanzeigen-Beobachtung wird beendet. Ist der Verkäufer weiterhin abonniert, kann die Anzeige erneut importiert werden.'
+    body=f'<a class="link" href="/public">← Abbrechen</a><h2>{title}</h2><p><b>{esc(label)}</b> · ID {esc(source)}</p><p>{note}</p><p>Auf Kleinanzeigen selbst wird nichts gelöscht.</p>'
+    body+=f'<form method="post" action="/public/delete/{esc(kind)}/{esc(source)}"><input type="hidden" name="token" value="{esc(token)}"><label><input type="checkbox" name="confirm" value="yes" required> Ich möchte lokal löschen.</label><button type="submit">Löschen bestätigen</button></form>'
+    return page(title,body,True)
+
+
+
 def refresh_status(record):
     if not record:return ''
     status=record['status']
@@ -178,7 +215,8 @@ def refresh_control(root):
 
 
 
-def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secret=None,schedule=""):
+def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secret=None,schedule="",deletions=None):
+    deletions=deletions or {}
     refresh=refresh or {}
     prefix="/public" if public else ""
     seller=query.get("seller",["all"])[0]
@@ -216,6 +254,9 @@ def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secre
             if rec:card+=f'<p class="muted"><small>{esc(refresh_status(rec))}</small></p>'
             if secret and (not rec or rec['status'] not in ('queued','running')):
                 card+=refresh_button(secret,'ad:'+r['id'],'Aktualisieren')
+            job=deletions.get(('ad',r['id']))
+            card+=delete_status(job)
+            if secret and job not in ('queued','running'):card+=delete_link('ad',r['id'])
             card+='</div>'
         cards.append('<div class="card">'+card+'</div>')
     options=''.join(f'<option value="{v}"'+(' selected' if status==v else '')+f'>{label}</option>' for v,label in [('all','Alle'),('present','Öffentlich abrufbar' if public else 'Im Konto sichtbar'),('absent','Historisch / nicht sichtbar')])
@@ -227,6 +268,9 @@ def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secre
         running=sum(r['status']=='running' for r in refresh.values())
         body+=f'<p><b>Nächster fremder Sync:</b> {esc(due_label(min(due) if due else None))} · {waiting} vorgemerkt · {running} in Bearbeitung</p>'
         if secret and total:body+=refresh_button(secret,'all','Alle Anzeigen aktualisieren')
+        deleting=sum(v in ('queued','running') for v in deletions.values())
+        errors=sum(v=='error' for v in deletions.values())
+        if deleting or errors:body+=f'<p class="muted">Löschaufträge: {deleting} vorgemerkt / laufend · {errors} fehlgeschlagen</p>'
     seller_filter=''
     if public:
         seller_filter='<select name="seller" aria-label="Verkäufer"><option value="all">Alle Verkäufer</option>'+''.join(
@@ -237,7 +281,7 @@ def listing_page(db,query,public=False,sources=(),controls="",refresh=None,secre
     return page('Übersicht',body,public)
 
 
-def details(db,aid,query,actions_root=None,public=False,sources=(),refresh=None,secret=None):
+def details(db,aid,query,actions_root=None,public=False,sources=(),refresh=None,secret=None,deletions=None):
     prefix="/public" if public else ""
     ad=db.execute('SELECT * FROM ads WHERE id=?',(aid,)).fetchone()
     if not ad: return None
@@ -261,6 +305,9 @@ def details(db,aid,query,actions_root=None,public=False,sources=(),refresh=None,
         if rec:fields.append(('Manueller Abruf',refresh_status(rec)))
         if secret and (not rec or rec['status'] not in ('queued','running')):
             body+=refresh_button(secret,'ad:'+aid,'Anzeige aktualisieren')
+        job=(deletions or {}).get(('ad',aid))
+        body+=delete_status(job)
+        if secret and job not in ('queued','running'):body+=delete_link('ad',aid)
     fields.extend((str(k),val) for k,val in (meta.get('attributes') or {}).items())
     body+='<h3>Details</h3><dl>'+''.join(f'<dt>{esc(k)}</dt><dd>{esc(val or "–")}</dd>' for k,val in fields)+'</dl>'
     body+='<h3>Versionshistorie</h3><p class="muted">Unterschiedliche gespeicherte API-Datenstände; Änderungen können auch technische Metadaten betreffen.</p><div class="versions">'
@@ -335,7 +382,7 @@ PUBLIC_STATUS={'pending':'Vorgemerkt','running':'Wird archiviert','ok':'Letzter 
                'unavailable':'Anzeige nicht öffentlich abrufbar'}
 
 
-def public_sources(root,secret,enabled):
+def public_sources(root,secret,enabled,deletions=None):
     if not root:return [],'<p class="muted">Öffentliche Importe sind nicht aktiviert.</p>'
     try:
         with closing(ads_actions.connect(root)) as db:
@@ -352,6 +399,9 @@ def public_sources(root,secret,enabled):
         label=row['label'] or row['source']
         state=PUBLIC_STATUS.get(row['status'],row['status'])
         body+=f'<p><b>{esc(label)}</b> <small>{kind} · {esc(row["source"])} · {esc(state)}<br>Letzter Abruf: {esc(date_label(row["last_scan"]))} · Nächster Abruf: {esc(due_label(row["next_scan"]))}</small></p>'
+        job=(deletions or {}).get((row['kind'],row['source']))
+        body+=delete_status(job)
+        if enabled and deletions is not None and job not in ('queued','running'):body+=delete_link(row['kind'],row['source'])
     if not rows:body+='<p class="muted">Noch keine Quellen hinterlegt.</p>'
     if enabled and rows:body+=refresh_button(secret,'sources','Alle Quellen aktualisieren')
     if enabled:body+='<p class="muted">Quellen werden regelmäßig geprüft. Falls die Bestandsliste nicht erreichbar ist, zunächst eine bekannte Anzeige desselben Verkäufers hinzufügen.</p>'
@@ -389,26 +439,33 @@ class Handler(BaseHTTPRequestHandler):
             query=parse_qs(path.query,max_num_fields=20)
             route=path.path
             public=route=='/public' or route.startswith('/public/')
-            sources=[];controls='';refresh={};secret=None
+            sources=[];controls='';refresh={};secret=None;deletions=None
             schedule=schedule_panel(root) if route in ('/','/public','/public/') else ''
             if public:
                 root=root/'public'
                 route=route[len('/public'):] or '/'
                 public_root=getattr(self.server,'public_root',None)
-                sources,controls=public_sources(public_root,getattr(self.server,'csrf_secret',b''),bool(public_root))
                 if public_root:
                     refresh=refresh_control(public_root)
                     # Forms are enabled only once the worker has initialized the schema.
                     try:
                         with closing(ads_actions.connect(public_root)) as queue:
                             queue.execute('SELECT 1 FROM public_refresh LIMIT 1')
+                            deletions=ads_public.deletion_jobs(queue)
                         secret=self.server.csrf_secret
                     except (sqlite3.Error,OSError,ValueError):pass
+                sources,controls=public_sources(public_root,getattr(self.server,'csrf_secret',b''),bool(public_root),deletions)
+                deletion=re.fullmatch(r'/delete/(ad|seller)/([0-9]+)',route)
+                if deletion and secret:
+                    with closing(ads_actions.connect(public_root)) as queue:
+                        body=delete_confirmation(root,queue,secret,*deletion.groups())
+                    if body:return self.reply(200,body)
+                    return self.reply(404,page('Nicht gefunden','<p>Quelle oder Anzeige nicht gefunden.</p>',True))
                 if route=='/' and not (root/'ads.sqlite3').exists():
-                    return self.reply(200,listing_page(None,query,True,sources,controls,refresh,secret,schedule))
+                    return self.reply(200,listing_page(None,query,True,sources,controls,refresh,secret,schedule,deletions))
             with closing(db_open(root)) as db:
                 if route=='/':
-                    return self.reply(200,listing_page(db,query,public,sources,controls,refresh,secret,schedule))
+                    return self.reply(200,listing_page(db,query,public,sources,controls,refresh,secret,schedule,deletions))
                 action=re.fullmatch(r'/ad/([0-9]+)/extend',route)
                 actions_root=None if public else getattr(self.server,'actions_root',None)
                 if action and actions_root:
@@ -422,7 +479,7 @@ class Handler(BaseHTTPRequestHandler):
                         v=db.execute('SELECT payload FROM ad_versions WHERE ad_id=? AND hash=?',(aid,key)).fetchone()
                         if v:return self.reply(200,v[0].encode(),'application/json',{'Content-Disposition':f'attachment; filename="ad-{aid}.json"'})
                     else:
-                        body=details(db,aid,query,actions_root,public,sources,refresh,secret)
+                        body=details(db,aid,query,actions_root,public,sources,refresh,secret,deletions)
                         if body:return self.reply(200,body)
                 match=re.fullmatch(r'/image/([0-9a-f]{64})',route)
                 if match:
@@ -490,10 +547,36 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(503,page('Nicht verfügbar','<p>Importdienst nicht verfügbar.</p>',True))
 
 
+    def post_delete(self,kind,source):
+        root=getattr(self.server,'public_root',None)
+        if not root:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>',True))
+        try:
+            length=int(self.headers.get('Content-Length','0'))
+            if not 0<length<=4096 or self.headers.get_content_type()!='application/x-www-form-urlencoded':
+                raise ValueError('Bad form')
+            self.connection.settimeout(10)
+            fields=parse_qs(self.rfile.read(length).decode(),strict_parsing=True,max_num_fields=2)
+            if set(fields)!= {'token','confirm'} or any(len(v)!=1 for v in fields.values()) or fields['confirm']!=['yes']:
+                raise ValueError('Confirmation required')
+            verified=verify_token(self.server.csrf_secret,source,'delete:'+kind,fields['token'][0])
+            if not verified:raise ValueError('Invalid token')
+            with closing(ads_actions.connect(root)) as queue:
+                if delete_target(self.server.root/'public',queue,kind,source) is None:
+                    raise ValueError('Unknown target')
+                ads_public.queue_delete(queue,verified[0],kind,source)
+            return self.reply(303,b'',extra={'Location':'/public'})
+        except (ValueError,TypeError):
+            return self.reply(400,page('Ungültige Anfrage','<p>Löschung nicht vorgemerkt. Bitte Bestätigung neu öffnen.</p>',True))
+        except (sqlite3.Error,OSError):
+            return self.reply(503,page('Nicht verfügbar','<p>Importdienst nicht verfügbar.</p>',True))
+
+
     def do_POST(self):
         if not self.authenticated():return
         if self.path=='/public/sources':return self.post_public()
         if self.path=='/public/refresh':return self.post_refresh()
+        deletion=re.fullmatch(r'/public/delete/(ad|seller)/([0-9]+)',self.path)
+        if deletion:return self.post_delete(*deletion.groups())
         root=getattr(self.server,'actions_root',None)
         match=re.fullmatch(r'/ad/([0-9]+)/extend',self.path)
         if not root or not match:return self.reply(404,page('Nicht gefunden','<p>Nicht gefunden.</p>'))

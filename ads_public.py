@@ -2,6 +2,7 @@
 from contextlib import closing
 from html.parser import HTMLParser
 import logging
+import json
 import os
 from pathlib import Path
 import re
@@ -74,6 +75,62 @@ def refresh_sources(db,now=None):
     with db:
         db.execute("""UPDATE public_sources SET next_scan=min(next_scan,max(last_scan+60,?))
             WHERE status<>'running'""",(now,))
+
+
+
+def queue_delete(db,request_id,kind,source):
+    source=numeric(source)
+    if kind not in ('ad','seller') or not re.fullmatch('[a-f0-9]{64}',request_id):
+        raise ValueError('Invalid deletion')
+    with db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM public_deletions WHERE kind=? AND source=? AND status IN ('queued','running')",(kind,source)).fetchone():
+            return False
+        return bool(db.execute("""INSERT OR IGNORE INTO public_deletions(id,kind,source,requested,status)
+            VALUES (?,?,?,?,'queued')""",(request_id,kind,source,time.time())).rowcount)
+
+
+def deletion_jobs(db):
+    return {(r['kind'],r['source']):r['status'] for r in db.execute(
+        'SELECT kind,source,status FROM public_deletions ORDER BY requested,id')}
+
+
+def process_deletion(queue,root):
+    """Only the public worker deletes local data, serially with public scans."""
+    with queue:
+        queue.execute('BEGIN IMMEDIATE')
+        row=queue.execute("SELECT * FROM public_deletions WHERE status='queued' ORDER BY requested,id LIMIT 1").fetchone()
+        if row is None:return False
+        queue.execute("UPDATE public_deletions SET status='running' WHERE id=?",(row['id'],))
+    status='error'
+    try:
+        kind,source=row['kind'],numeric(row['source'])
+        if kind not in ('seller','ad'):raise ValueError('Invalid deletion kind')
+        if kind=='ad' and (root/'ads.sqlite3').exists():
+            with closing(connect_archive(root)) as db:
+                # Persist candidates before deleting rows so interrupted cleanup
+                # can resume without forgetting unreferenced image files.
+                candidates=set(json.loads(row['images']))
+                candidates.update(r[0] for r in db.execute(
+                    'SELECT DISTINCT hash FROM ad_images WHERE ad_id=? AND hash IS NOT NULL',(source,)))
+                candidates={h for h in candidates if isinstance(h,str) and re.fullmatch('[a-f0-9]{64}',h)}
+                with queue:queue.execute('UPDATE public_deletions SET images=? WHERE id=?',(json.dumps(sorted(candidates)),row['id']))
+                with db:
+                    for table,column in (('ad_images','ad_id'),('ad_versions','ad_id'),('public_sellers','ad_id'),('ads','id')):
+                        db.execute(f'DELETE FROM {table} WHERE {column}=?',(source,))
+                for key in candidates:
+                    if not db.execute('SELECT 1 FROM ad_images WHERE hash=? LIMIT 1',(key,)).fetchone():
+                        (root/'images'/key).unlink(missing_ok=True)
+        with queue:
+            queue.execute('DELETE FROM public_sources WHERE kind=? AND source=?',(kind,source))
+            if kind=='ad':queue.execute('DELETE FROM public_refresh WHERE ad_id=?',(source,))
+            queue.execute("UPDATE public_deletions SET status='ok',images='[]' WHERE id=?",(row['id'],))
+        status='ok'
+        logging.info('Local public archive deletion completed (%s)',kind)
+    except Exception as e:
+        logging.warning('Local public archive deletion failed (%s)',type(e).__name__)
+        with queue:queue.execute("UPDATE public_deletions SET status=? WHERE id=?",(status,row['id']))
+    return True
 
 
 
@@ -227,6 +284,7 @@ def process_one(actions_root=ads_actions.ROOT,root=ROOT,api=None):
     now=time.time()
     interval=max(3600,int(os.getenv('ADS_PUBLIC_SCAN_SECONDS','21600')))
     with closing(ads_actions.connect(actions_root)) as queue:
+        if process_deletion(queue,root):return True
         with queue:
             queue.execute('BEGIN IMMEDIATE')
             manual=queue.execute("SELECT * FROM public_refresh WHERE status='queued' AND due<=? ORDER BY due,ad_id LIMIT 1",(now,)).fetchone()

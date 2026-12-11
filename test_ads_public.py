@@ -110,6 +110,61 @@ class PublicTest(unittest.TestCase):
             ads_public.refresh_sources(db,now=500)
             self.assertEqual(db.execute('SELECT next_scan FROM public_sources').fetchone()[0],10000)
 
+    def test_local_deletion_preserves_other_ads_and_seller_subscription(self):
+        with closing(ads_public.connect_archive(self.public)) as db:
+            ads_public.save_public(db,self.public,self.api,'42',self.raw('42'))
+            ads_public.save_public(db,self.public,self.api,'43',self.raw('43'))
+            self.public.joinpath('images').mkdir(exist_ok=True)
+            shared='a'*64;unique='b'*64
+            for key in (shared,unique):(self.public/'images'/key).write_bytes(b'image')
+            with db:
+                for aid,key,pos in [('42',shared,0),('42',unique,1),('43',shared,0)]:
+                    version=db.execute('SELECT latest FROM ads WHERE id=?',(aid,)).fetchone()[0]
+                    db.execute('INSERT INTO ad_images VALUES (?,?,?,?,?,?)',(aid,version,pos,'https://img.kleinanzeigen.de/a',key,'image/jpeg'))
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-bestandsliste.html?userId=123','Family')
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-anzeige/test/42-86-01','')
+            ads_public.queue_refresh(db,['42'])
+            self.assertTrue(ads_public.queue_delete(db,'1'*64,'ad','42'))
+            self.assertFalse(ads_public.queue_delete(db,'2'*64,'ad','42'))
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        self.api._fetch_ad_json.assert_not_called()
+        self.api.extend_ad.assert_not_called()
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.assertEqual([r[0] for r in db.execute('SELECT id FROM ads')],['43'])
+            for table in ('ad_versions','ad_images','public_sellers'):
+                self.assertEqual(db.execute(f'SELECT count(*) FROM {table} WHERE ad_id=?',('42',)).fetchone()[0],0)
+        self.assertTrue((self.public/'images'/shared).exists())
+        self.assertFalse((self.public/'images'/unique).exists())
+        with closing(ads_actions.connect(self.queue)) as db:
+            self.assertEqual([tuple(r) for r in db.execute('SELECT kind,source FROM public_sources')],[('seller','123')])
+            self.assertEqual(db.execute('SELECT count(*) FROM public_refresh').fetchone()[0],0)
+            self.assertFalse(ads_public.queue_delete(db,'1'*64,'ad','42'))
+        # The seller scan may rediscover deleted public ads.
+        self.api._fetch_ad_json.side_effect=lambda aid:self.raw(aid)
+        with patch.object(ads_public,'seller_inventory',return_value={'42','43'}):
+            self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM ads').fetchone()[0],2)
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.queue_delete(db,'3'*64,'seller','123')
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        with closing(ads_actions.connect(self.queue)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM public_sources').fetchone()[0],0)
+        with closing(ads_public.connect_archive(self.public)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM ads').fetchone()[0],2)
+
+    def test_delete_unimported_source(self):
+        with closing(ads_actions.connect(self.queue)) as db:
+            ads_public.add_source(db,'https://www.kleinanzeigen.de/s-anzeige/test/42-86-01','')
+            ads_public.queue_delete(db,'1'*64,'ad','42')
+        self.assertTrue(ads_public.process_one(self.queue,self.public,self.api))
+        self.assertFalse(self.public.exists())
+        with closing(ads_actions.connect(self.queue)) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM public_sources').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT status FROM public_deletions').fetchone()[0],'ok')
+        self.api._fetch_ad_json.assert_not_called()
+
     def test_worker_source_and_web_isolation(self):
         with closing(ads_archive.connect(self.root)) as db:
             ads_archive.save_listing(db,'11',{'id':'11'},{'title':'Private own'},self.root/'images','today')
@@ -148,6 +203,21 @@ class PublicTest(unittest.TestCase):
             self.assertEqual(request('/ad/42')[0],404)
             self.assertEqual(request('/public/ad/11')[0],404)
             self.assertEqual(request('/public/ad/42/extend',{'confirm':'yes'})[0],404)
+            self.assertIn(b'/public/delete/ad/42',body)
+            self.assertIn(b'/public/delete/seller/123',body)
+            self.assertNotIn(b'/public/delete/',request('/')[1])
+            self.assertEqual(request('/public/delete/ad/11')[0],404)
+            status,confirm=request('/public/delete/ad/42')
+            self.assertEqual(status,200)
+            delete_token=re.search(rb'name="token" value="([^"]+)"',confirm)[1].decode()
+            self.assertEqual(request('/public/delete/ad/43',{'token':delete_token,'confirm':'yes'})[0],400)
+            self.assertEqual(request('/public/delete/ad/42',{'token':delete_token,'confirm':'no'})[0],400)
+            self.assertEqual(request('/public/delete/ad/42',{'token':delete_token,'confirm':'yes'})[0],303)
+            self.assertEqual(request('/public/delete/ad/42',{'token':delete_token,'confirm':'yes'})[0],303)
+            with closing(ads_actions.connect(self.queue)) as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM public_deletions').fetchone()[0],1)
+            self.assertIn('Löschung vorgemerkt'.encode(),request('/public/ad/42')[1])
+
             token=re.search(rb'name="token" value="([^"]+)"',body)[1].decode()
             form={'url':'https://www.kleinanzeigen.de/s-anzeige/test/44-86-01','label':'','token':'bad'}
             self.assertEqual(request('/public/sources',form)[0],400)

@@ -1,6 +1,6 @@
 # Kleinanzeigen Mail Sync
 
-**Current application version: 0.13.0.** A self-hosted, append-only archive
+**Current application version: 0.14.0.** A self-hosted, append-only archive
 for Kleinanzeigen conversations, including sent and received messages and
 available attachments. Designed for Docker Compose on Unraid and an existing
 IMAP mailbox (including Outlook conversation view).
@@ -738,3 +738,27 @@ status changes. These operations do not renew or write to Kleinanzeigen.
 No new mounts or flags are required. Recreate both worker and web service
 after pulling the updated image; the worker creates the new local queue
 table automatically while preserving the previous schema and data.
+
+### Delete public listings and seller subscriptions (v0.14.0)
+
+On **Fremde Anzeigen**, use **Verkäufer löschen** to stop monitoring a
+seller. Previously archived listings and independently subscribed individual
+listings are retained. **Anzeige löschen** removes that listing's local
+snapshots, its image references, its individual subscription (if any), and
+pending manual refresh requests. Image files are removed only if no other
+public listing or version references them.
+
+Both actions require explicit confirmation and are processed by the archive
+worker when idle, before further public scans. The web service retains its
+read-only archive mount. Refresh the browser to see the result. If a seller
+is still monitored, their currently available deleted listing can be
+rediscovered on the next scan. There is no permanent exclusion list.
+
+These actions are explicit exceptions to the normal archival retention
+policy and cannot be undone locally without a backup or a new import.
+They do not delete anything on Kleinanzeigen or affect the own-ad or
+message archive. Back up the public archive and actions database before
+deleting important historical data.
+
+No additional configuration is needed. Pull and recreate both the archive
+and ads-web services; the worker initializes the deletion queue automatically.
